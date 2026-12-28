@@ -7,7 +7,7 @@
 'require uci';
 
 var PKG = 'auto-pci-cell-ca';
-var VERSION = '0.8.2';
+var VERSION = '0.9.0';
 var callStatus = rpc.declare({ object: PKG, method: 'status', expect: {} });
 var callPorts = rpc.declare({ object: PKG, method: 'ports', expect: { ports: [] } });
 var callTest = rpc.declare({ object: PKG, method: 'test_port', params: [ 'port' ], expect: {} });
@@ -31,6 +31,27 @@ var CSS = '\
 .apcca-card h4 { margin:0 0 .5em; padding:0; border:0; background:none; font-size:.78em; font-weight:600; text-transform:uppercase; letter-spacing:.05em; opacity:.7; }\
 .apcca-big { font-size:1.45em; font-weight:700; line-height:1.25; font-variant-numeric:tabular-nums; }\
 .apcca-sub { margin-top:.3em; font-size:.88em; opacity:.8; font-variant-numeric:tabular-nums; }\
+.apcca-network { display:grid; grid-template-columns:minmax(18em, 1fr) minmax(0, 2fr); gap:1em 1.5em; align-items:center; margin-bottom:.75em; }\
+.apcca-network .apcca-sub { font-size:.95em; }\
+.apcca-radios { min-width:0; }\
+.apcca-radio { display:grid; grid-template-columns:1.45fr repeat(4,1fr); align-items:center; gap:.75em; padding-left:1.5em; border-left:1px solid var(--apcca-line); font-variant-numeric:tabular-nums; }\
+.apcca-radio + .apcca-radio { margin-top:1em; }\
+.apcca-radio strong { font-size:1.1em; line-height:1.4; }\
+.apcca-level { display:flex; align-items:center; gap:.5em; }\
+.apcca-bars { display:inline-flex; gap:2px; align-items:flex-end; height:1.2em; color:var(--apcca-ok); }\
+.apcca-bars.fair { color:var(--apcca-warn); } .apcca-bars.weak { color:var(--apcca-bad); }\
+.apcca-bars span { display:block; width:.32em; border-radius:1px; background:var(--apcca-line); }\
+.apcca-bars span.on { background:currentColor; }\
+@container apcca (max-width:64em) {\
+.apcca-network { grid-template-columns:minmax(0,1fr); }\
+.apcca-radio { padding:1em 0 0; border-left:0; border-top:1px solid var(--apcca-line); }\
+}\
+@container apcca (max-width:39em) {\
+.apcca-radio { grid-template-columns:repeat(4,minmax(0,1fr)); }\
+.apcca-strength { grid-column:1/-1; display:flex; align-items:center; gap:1em; flex-wrap:wrap; }\
+.apcca-strength h4 { margin:0; }\
+}\
+@container apcca (max-width:28em) { .apcca-radio { grid-template-columns:repeat(2,minmax(0,1fr)); } }\
 .apcca-scroll { overflow-x:auto; border:1px solid var(--apcca-line); border-radius:10px; margin-bottom:1em; }\
 .apcca table { width:100%; border-collapse:collapse; margin:0; }\
 .apcca th, .apcca td { padding:.5em .75em; text-align:left; border-top:1px solid var(--apcca-line); white-space:nowrap; }\
@@ -246,6 +267,98 @@ function renderHead(s) {
 	]);
 }
 
+function networkTechnology(s, nr) {
+	if (s.serving == 'other')
+		return '5G SA' + (nr ? ' | n' + nr : '');
+
+	var primary = s.band, secondary = [];
+	if (s.ca_state == 'active' && +s.ca_count > 1) {
+		(s.carriers || []).forEach(function(c) {
+			if (c.state != 'active' || !/^[1-9]\d*$/.test(c.band))
+				return;
+			if (c.role == 'PCC')
+				primary = c.band;
+			else if (c.role == 'SCC')
+				secondary.push('B' + c.band);
+		});
+	}
+	// Parallel carriers can share a band. Keep every active EARFCN.
+	var bands = /^[1-9]\d*$/.test(primary) ? 'B' + primary : '';
+	if (secondary.length && bands)
+		bands += ' + ' + secondary.join(' / ');
+	if (nr)
+		bands += (bands ? ' · ' : '') + 'n' + nr;
+	return (nr ? '5G NSA' : (secondary.length ? '4G+' : '4G')) + (bands ? ' | ' + bands : '');
+}
+
+function signalNumber(value, min, max) {
+	return /^-?\d+$/.test(value) && +value >= min && +value <= max ? +value : null;
+}
+
+function signalMetric(label, value, unit) {
+	return E('div', {}, [
+		E('h4', {}, label),
+		E('strong', {}, value == null ? '—' : value + ' ' + unit)
+	]);
+}
+
+function signalRow(s, nr, dual) {
+	var rsrp = signalNumber(nr ? s.nr_rsrp : s.rsrp, -140, -44);
+	var rsrq = signalNumber(nr ? s.nr_rsrq : s.rsrq, -20, -3);
+	var sinr = nr ? signalNumber(s.nr_sinr, -20, 30) : signalNumber(s.sinr, 0, 25);
+	// Quectel QENG encodes LTE SINR on a 0–25 scale. NR already reports dB.
+	if (!nr && sinr != null)
+		sinr = 2 * sinr - 20;
+	var level = rsrp == null ? 0 : rsrp >= -80 ? 4 : rsrp >= -90 ? 3 : rsrp >= -100 ? 2 : 1;
+	var ratings = [ '—', _('Weak'), _('Fair'), _('Good'), _('Excellent') ];
+	var heading = dual ? (nr ? _('5G signal') : _('LTE signal')) : _('Signal level');
+	var fields = [
+		E('div', { 'class': 'apcca-strength' }, [
+			E('h4', {}, heading),
+			E('div', { 'class': 'apcca-level' }, [
+				E('span', { 'class': 'apcca-bars' + (level == 1 ? ' weak' : level == 2 ? ' fair' : ''), 'aria-hidden': 'true' },
+					[ 1, 2, 3, 4 ].map(function(i) {
+						return E('span', { 'class': i <= level ? 'on' : '', 'style': 'height:' + (i * 25) + '%' });
+					})),
+				E('strong', {}, ratings[level])
+			])
+		]),
+		signalMetric('RSRP', rsrp, 'dBm'),
+		signalMetric('RSRQ', rsrq, 'dB'),
+		signalMetric('SINR', sinr, 'dB')
+	];
+	if (!nr)
+		fields.push(signalMetric('RSSI', signalNumber(s.rssi, -140, -1), 'dBm'));
+	return E('div', { 'class': 'apcca-radio' }, fields);
+}
+
+function renderNetwork(s) {
+	var live = s.running && s.state != 'switching' && (s.serving == 'lte' || s.serving == 'other');
+	var nr = live && /^[1-9]\d{0,2}$/.test(s.nr_band) ? s.nr_band : '';
+	var code = /^\d{3}$/.test(s.mcc) && /^\d{2,3}$/.test(s.mnc) ? s.mcc + '-' + s.mnc : '';
+	var operator = s.operator && !/[<>]/.test(s.operator) ? s.operator : '';
+	var summary = !s.running ? _('Service stopped') : s.state == 'switching' ? _('Switching cells') :
+		s.serving == 'none' ? _('No service') : _('Waiting for modem');
+	var radios = [];
+	if (live) {
+		summary = networkTechnology(s, nr);
+		if (s.serving == 'lte')
+			radios.push(signalRow(s, false, !!nr));
+		if (nr || s.serving == 'other')
+			radios.push(signalRow(s, true, s.serving == 'lte'));
+	}
+	return E('div', { 'class': 'apcca-card apcca-network' }, [
+		E('div', {}, [
+			E('h4', {}, _('Network')),
+			E('div', { 'class': 'apcca-big' }, summary),
+			live ? E('div', { 'class': 'apcca-sub' }, [
+				_('Operator') + ' · ', operator || code || '—', operator && code ? ' (' + code + ')' : ''
+			]) : ''
+		]),
+		E('div', { 'class': 'apcca-radios' }, radios)
+	]);
+}
+
 function renderCards(s) {
 	var isLte = s.serving == 'lte';
 	var prio = +s.priority;
@@ -256,7 +369,6 @@ function renderCards(s) {
 
 	return E('div', { 'class': 'apcca-grid' }, [
 		card(_('Current cell (PCI / EARFCN)'), cell, isLte ? (s.list && s.list != 'main' && s.list != 'none' ? (s.list_name || _('Timed list')) + ', ' : '') + (prio > 0 ? _('Priority') + ' ' + prio : _('Not on the list')) + (s.band ? ', ' + _('band') + ' ' + s.band : '') : ''),
-		card(_('Signal'), isLte && s.rsrp ? s.rsrp + ' dBm' : '-', isLte ? 'RSRQ ' + s.rsrq + ' dB, SINR ' + s.sinr + ' dB, RSSI ' + s.rssi + ' dBm' : ''),
 		E('div', { 'class': 'apcca-card apcca-card-phone' }, [
 			E('div', {}, [
 				E('h4', {}, _('Switching')),
@@ -554,7 +666,7 @@ function renderAll(s, map) {
 	else {
 		if (s.state == 'other_lock')
 			content.push(E('p', { 'class': 'apcca-warn' }, _('Auto Pci Cell with CA pauses lock changes while the firmware’s PCI lock is on.')));
-		content.push(renderCards(s), renderCA(s, map));
+		content.push(renderNetwork(s), renderCards(s), renderCA(s, map));
 	}
 
 	content.push(E('div', { 'class': 'apcca-title' }, _('Cells')), renderCells(s));

@@ -141,6 +141,7 @@ grep -qx 'reload auto-pci-cell-ca' "$box/params"
 	RUN="$box/sample" STATUS="$box/sample/status" HISTORY="$box/sample/history" ORIG="$box/sample/original"
 	mkdir "$RUN"
 	printf '%s\n' 'cell_1=252,525,active,0,3,' 'cell_2=240,1725,available,0,2,ca_miss' 'cell_3=41,1725,available,0' > "$STATUS"
+	printf '%s\n' 'operator=Example Mobile' 'mcc=413' 'mnc=01' 'nr_band=78' >> "$STATUS"
 	pidof() { return 1; }
 	json_init() { :; }
 	json_add_boolean() { :; }
@@ -152,6 +153,10 @@ grep -qx 'reload auto-pci-cell-ca' "$box/params"
 	json_dump() { :; }
 	json_add_string() { echo "$1=$2"; }
 	status > "$box/export"
+	[ "$(grep -E '^(operator|mcc|mnc|nr_band)=' "$box/export")" = 'operator=Example Mobile
+mcc=413
+mnc=01
+nr_band=78' ] || { echo 'FAIL network details in rpcd'; exit 1; }
 	[ "$(grep '^ca_best=' "$box/export")" = 'ca_best=3
 ca_best=2
 ca_best=' ] || { echo 'FAIL per-cell CA counts in rpcd'; exit 1; }

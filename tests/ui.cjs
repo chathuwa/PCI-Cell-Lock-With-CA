@@ -68,6 +68,8 @@ async function render(status = {}, rows = [], { readonly = false, restart = () =
 		: el?.tag ? [el, ...contents(el.body)] : [el];
 	const nodes = contents(page.body[1]);
 	return {
+		network: contents(nodes.find(el => el?.attrs?.class?.split(' ').includes('apcca-network')))
+			.filter(el => typeof el === 'string' && el).join(' '),
 		calls, requests, notifications, styles: page.body[0].body,
 		historyId: nodes.find(el => el?.attrs?.id)?.attrs.id,
 		heading: nodes.find(el => el?.tag === 'h2')?.body,
@@ -232,6 +234,54 @@ const aggregated = {
 	serving: 'lte', pci: '175', earfcn: '400', band: '1', rsrp: '-85',
 	ca_state: 'active', ca_count: '3', ca_bandwidth: '45', carriers: carriers.slice(0, 3)
 };
+
+const network = {
+	...aggregated, mcc: '413', mnc: '01', operator: 'Example Mobile',
+	rsrp: '-90', rsrq: '-11', sinr: '16', rssi: '-59'
+};
+
+test('Network displays operator, active bands in primary order and advanced signal readings', async () => {
+	const rows = carriers.map((c, i) => ({ ...c, band: ['1', '40', '7', '3'][i] }));
+	const { network: summary } = await render({ ...network, ca_count: '4', carriers: [rows[1], rows[0], ...rows.slice(2)] });
+	assert.match(summary, /Network 4G\+ \| B1 \+ B40 \/ B7 \/ B3/);
+	assert.match(summary, /Operator.*Example Mobile.*413-01/);
+	assert.match(summary, /Good/);
+	for (const metric of ['RSRP -90 dBm', 'RSRQ -11 dB', 'SINR 12 dB', 'RSSI -59 dBm'])
+		assert.ok(summary.includes(metric), summary);
+});
+
+test('Network keeps different carriers on B1 and excludes parked, stale and unconfirmed bands', async () => {
+	const rows = [...carriers.slice(0, 2), { ...carriers[2], band: '1' }, { ...carriers[3], state: 'inactive' }];
+	const live = await render({ ...network, carriers: rows });
+	assert.match(live.network, /4G\+ \| B1 \+ B3 \/ B1/);
+	assert.doesNotMatch(live.network, /B20/);
+	for (const ca_state of ['inactive', 'unavailable', 'waiting']) {
+		const { network: summary } = await render({ ...network, operator: '', ca_state, ca_last_count: '4' });
+		assert.match(summary, /4G \| B1/);
+		assert.match(summary, /Operator.*413-01/);
+		assert.doesNotMatch(summary, /4G\+|B3|B8/);
+	}
+	for (const changes of [{ state: 'switching' }, { serving: 'none' }, { running: false }, { state: 'peer_lock' }, { serving: 'err' }])
+		assert.doesNotMatch((await render({ ...network, ...changes })).network, /4G|B1|413|Example|-90/);
+});
+
+test('Network gives RSRP a level and hides missing, malformed and out of range readings', async () => {
+	for (const [rsrp, rating] of [['-80', 'Excellent'], ['-90', 'Good'], ['-100', 'Fair'], ['-101', 'Weak']])
+		assert.ok((await render({ ...network, rsrp })).network.includes(rating));
+	const bad = await render({ ...network, rsrp: '-32768', rsrq: '-', sinr: '255', rssi: undefined });
+	assert.doesNotMatch(bad.network, /-32768|255|undefined|NaN|Weak|Excellent|[—-] dBm/);
+	assert.match((await render({ ...network, sinr: '0' })).network, /SINR -20 dB/);
+});
+
+test('5G NSA keeps LTE aggregation and NR measurements separate, SA hides the LTE anchor', async () => {
+	const nsa = { ...network, nr_band: '78', nr_rsrp: '-96', nr_sinr: '13', nr_rsrq: '-12' };
+	const mixed = await render(nsa);
+	assert.match(mixed.network, /5G NSA \| B1 \+ B3 \/ B8.*n78/);
+	assert.match(mixed.network, /LTE.*RSRP -90 dBm.*SINR 12 dB.*5G.*RSRP -96 dBm.*SINR 13 dB/);
+	const only = await render({ ...nsa, serving: 'other' });
+	assert.match(only.network, /5G SA \| n78.*RSRP -96 dBm/);
+	assert.doesNotMatch(only.network, /B1|LTE|RSSI|4G|B3|B8|-90/);
+});
 
 test('app and CA badges can wrap independently of headings and bandwidth', async () => {
 	const page = await render({ ...aggregated, enabled: '1', state: 'locked', data: 'up', ca_target: '4' });

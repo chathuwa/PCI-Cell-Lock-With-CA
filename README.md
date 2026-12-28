@@ -18,6 +18,16 @@ The app defers optional moves during detected calls and SMS activity or when it 
 
 It starts at boot and runs without the LuCI page open. It only sends 4G lock commands and never changes 5G locks, bands or network mode.
 
+## Network
+
+Open **Services → Auto Pci Cell with CA**. The **Network** panel shows the serving operator, its numeric network code (MCC-MNC), and the current technology and bands. For example, `4G+ | B1 + B40 / B7 / B3` means B1 is the primary and B40, B7 and B3 are active secondary carriers. Two different frequencies can share a band, so `B1 + B3 / B1` is a valid three-carrier reading. Only live active carriers appear here. While CA is being checked, the panel shows the serving band alone. The CA table below explains the current reading and the search target.
+
+**Signal level** uses RSRP. Four bars mean excellent (−80 dBm or stronger), three mean good (−90 to below −80), two mean fair (−100 to below −90) and one means weak (below −100). These [approximate strength ranges](https://wiki.teltonika-networks.com/view/Mobile_Signal_Strength_Recommendations) do not predict speed or change the lock threshold. RSRQ measures signal quality, SINR compares the signal to interference and noise, and LTE RSSI measures total received power. A dash means a measurement is missing or invalid.
+
+On 5G NSA the LTE anchor and the 5G signal have separate readings. On 5G SA the panel shows NR measurements alone. The app follows the [Quectel RG50xQ manual, sections 5.19 and 5.20](https://www.quectel.com/content/uploads/2024/05/Quectel_RG50xQRM5xxQ_Series_AT_Commands_Manual_V1.2.pdf#page=103) and converts the LTE `AT+QENG` SINR index to dB using `2 × index − 20`. NR SINR already uses dB.
+
+While the status page is being monitored, the app reads the registered operator with `AT+QSPN`. If needed it tries `AT+COPS?` on the next update. Names are cached in memory for five minutes per AT port and network code. If a usable name is missing, the numeric code stays visible. Neither query changes network selection or modem settings.
+
 ## Carrier aggregation
 
 On narrow screens, the status badges sit below the heading. The active carrier count and the selected minimum wrap separately when space is tight.
@@ -56,24 +66,24 @@ With a 4CA target, **Best 3CA** means the best confirmed reading so far was thre
 
 ## Install
 
-**Version 0.8.2 upgrades the separate CA app from v0.8.1.** The package is `auto-pci-cell-ca`. It has its own LuCI page, service, settings, history and saved lock. Installation leaves `auto-pci-cell` and its settings in place. Fresh installs start with automatic locking off and an empty list. An upgrade keeps your settings, so a manual target with probing enabled can start a search after installation.
+**Version 0.9.0 upgrades the separate CA app from v0.8.2.** The package is `auto-pci-cell-ca`. It has its own LuCI page, service, settings, history and saved lock. Installation leaves `auto-pci-cell` and its settings in place. Fresh installs start with automatic locking off and an empty list. An upgrade keeps your settings, so a manual target with probing enabled can start a search after installation.
 
-On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-ca-0.8.2-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.2/auto-pci-cell-ca-0.8.2-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.2/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
+On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-ca-0.9.0-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.9.0/auto-pci-cell-ca-0.9.0-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.9.0/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
 
     cd /tmp
-    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-ca-0.8.2-r1.apk
+    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-ca-0.9.0-r1.apk
 
 On MyWRT, [build the IPK](#build) and install it with opkg.
 
-    opkg install /tmp/auto-pci-cell-ca_0.8.2-1_all.ipk
+    opkg install /tmp/auto-pci-cell-ca_0.9.0-1_all.ipk
 
-Log out of LuCI and back in. Open **Services → Auto Pci Cell with CA**, refresh the page and check for **LuCI v0.8.2** in the footer. On a fresh install, add your cells and order them by preference.
+Log out of LuCI and back in. Open **Services → Auto Pci Cell with CA**, refresh the page and check for **LuCI v0.9.0** in the footer. On a fresh install, add your cells and order them by preference.
 
 ### Switching between apps
 
 Keep both apps installed, but enable automatic locking in only one at a time. Turn off the current app in LuCI, choose **Save & Apply** and wait for it to finish releasing the lock before enabling the other app. The CA app pauses modem polling, lock changes and reconnects while the original app is enabled or has a pending release. It resumes automatically when the original app finishes.
 
-**If you installed CA v0.6.0 or v0.6.1**, those builds used the original package name. Installing v0.8.2 leaves that older build in place, so you may see two entries called **Auto Pci Cell with CA**. The older page ends in `/auto-pci-cell` and the new one ends in `/auto-pci-cell-ca`. Settings are separate and are not copied automatically.
+**If you installed CA v0.6.0 or v0.6.1**, those builds used the original package name. Installing v0.9.0 leaves that older build in place, so you may see two entries called **Auto Pci Cell with CA**. The older page ends in `/auto-pci-cell` and the new one ends in `/auto-pci-cell-ca`. Settings are separate and are not copied automatically.
 
 To restore the original app in that case, back up `/etc/config/auto-pci-cell`, disable locking on the older page and wait until `/etc/auto-pci-cell/original` is gone. Then replace the older package with your original Auto Pci Cell build, such as [v0.5.0](dist/auto-pci-cell-0.5.0-r1.apk). Check the cell list before enabling it. If you already have the original app, leave it installed.
 

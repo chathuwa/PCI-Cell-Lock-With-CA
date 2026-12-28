@@ -58,6 +58,10 @@ SIM_ACTIVE=0
 PROBE_NEXT=1
 LAST_LIST_CHECK=0
 S_ST=err
+OP_KEY=
+OP_NAME=
+OP_NEXT=0
+OP_QUERY=AT+QSPN
 CA_TARGET=0
 CA_SAMPLE=
 CA_COUNT=
@@ -220,7 +224,8 @@ pause_for_peer() {
 	STATE=peer_lock DETAIL= PORT= STARTED=0 TARGET=0 RECOVERY=1 PENDING=0 ROLLBACK=
 	BAD_SINCE= MISMATCH_SINCE= CALM_SINCE=0 CA_SAMPLE= PROTECT=none
 	DATA_PORT= DATA_STATE= STALE_SINCE= DATA_SEEN=0
-	S_ST=err S_PCI= S_EAR= S_BAND= S_RSRP= S_RSRQ= S_RSSI= S_SINR=
+	clear_serving
+	OP_KEY= OP_NAME=
 	NEIGH_LIST= NEIGH_OK=0
 	while [ "$i" -le "$N" ]; do
 		eval "SEEN_$i=0"
@@ -267,35 +272,47 @@ at() {
 	peer_lock_on && return 1
 	if [ "$PORT" = 5gmodem ]; then
 		AT_OUT=$("$G5_AT" "$(g5_port)" "$1" "${2:-5}" 2>/dev/null) || return 1
-		at_tidy
+		at_tidy "$1"
 		return
 	fi
 	if [ "$PORT" = qmodem ]; then
 		AT_OUT=$(qm_at "$1" "${2:-5}") || return 1
-		at_tidy
+		at_tidy "$1"
 		return
 	fi
 	if [ "$PORT" = mm ]; then
 		AT_OUT=$(mmcli -m any --timeout=$((${2:-5} + 3)) --command="$1" 2>/dev/null) || return 1
 		[ -n "$AT_OUT" ] || return 1
-		AT_OUT=$(printf '%s\nOK\n' "${AT_OUT#response: }" | tr -d "\r\"\\\\' ")
+		# mmcli wraps the reply in single quotes. Keep apostrophes in names.
+		AT_OUT=${AT_OUT#response: }
+		AT_OUT=${AT_OUT#\'}
+		AT_OUT=${AT_OUT%\'}
+		AT_OUT=$(printf '%s\nOK\n' "$AT_OUT" | at_strip "$1")
 		return 0
 	fi
 	if ! ubus list at-daemon >/dev/null 2>&1; then
 		AT_OUT=$(tty_at "$PORT" "$1" "${2:-5}") || return 1
-		at_tidy
+		at_tidy "$1"
 		return
 	fi
 	esc=$(printf '%s' "$1" | sed 's/"/\\"/g')
 	AT_OUT=$(ubus -t $((${2:-5} + 3)) call at-daemon sendat \
 		"{\"at_port\":\"$PORT\",\"at_cmd\":\"$esc\",\"timeout\":${2:-5}}" 2>/dev/null) || return 1
 	AT_OUT=$(printf '%s\n' "$AT_OUT" | sed -n 's/^[[:space:]]*"response": "\(.*\)",\{0,1\}$/\1/p' |
-		sed 's/\\r//g; s/\\n/\n/g' | tr -d '"\\ ')
+		sed 's/\\r//g; s/\\n/\n/g' | at_strip "$1")
 	[ -n "$AT_OUT" ]
 }
 
+at_strip() {
+	# Preserve spaces inside network names on every modem transport.
+	case "$1" in
+	AT+QSPN|'AT+COPS?') tr -d '\r"\\' ;;
+	*) tr -d "\r\"\\\\' " ;;
+	esac
+}
+
 at_tidy() {
-	AT_OUT=$(printf '%s\n' "$AT_OUT" | grep -v '^AT' | tr -d "\r\"\\\\' " | grep .)
+	AT_OUT=$(printf '%s\n' "$AT_OUT" | grep -v '^AT' | at_strip "$1" | grep .)
 	[ -n "$AT_OUT" ] || return 1
 	case "$NL$AT_OUT$NL" in
 	*"${NL}OK$NL"*|*ERROR*) ;;
@@ -343,10 +360,19 @@ qm_at() {
 	k=$(printf '%s' "$p" | tr -c 'A-Za-z0-9_' '_')
 	mkdir -p /var/lock
 	(
-		flock -x 9 || exit 1
+		case "$1" in
+		AT+QSPN|'AT+COPS?') flock -n -x 9 || exit 1 ;;
+		*) flock -x 9 || exit 1 ;;
+		esac
 		# The original app can acquire control while this command is queued.
 		peer_lock_on && exit 1
 		if [ "$(uci -q get qmodem.main.at_tool)" = 1 ] || ! command -v tom_modem >/dev/null; then
+			case "$1" in
+			AT+QSPN|'AT+COPS?')
+				command -v timeout >/dev/null || exit 1
+				timeout "$t" sms_tool_q -d "$p" at "$1"
+				exit $? ;;
+			esac
 			sms_tool_q -d "$p" at "$1"
 		else
 			tom_modem -d "$p" -o a -c "$1" -t "$t"
@@ -416,10 +442,15 @@ find_port() {
 	[ -n "$PORT" ]
 }
 
+clear_serving() {
+	S_ST=err S_PCI= S_EAR= S_BAND= S_RSRP= S_RSRQ= S_RSSI= S_SINR= S_NR=0
+	S_MCC= S_MNC= NR_BAND= NR_RSRP= NR_RSRQ= NR_SINR=
+}
+
 read_serving() {
 	local l sc=
 
-	S_ST=err S_PCI= S_EAR= S_BAND= S_RSRP= S_RSRQ= S_RSSI= S_SINR= S_NR=0
+	clear_serving
 	at_want 'AT+QENG="servingcell"' '+QENG:servingcell' || return 1
 	IFS=$NL
 	for l in $AT_OUT; do
@@ -434,13 +465,26 @@ read_serving() {
 			case "$3" in
 			LTE)
 				shift 3
+				S_MCC=$2 S_MNC=$3
 				S_PCI=$5 S_EAR=$6 S_BAND=$7 S_RSRP=${11} S_RSRQ=${12} S_RSSI=${13} S_SINR=${14}
 				;;
-			NR5G-SA) S_NR=1 ;;
+			NR5G-SA)
+				S_NR=1 S_MCC=$5 S_MNC=$6
+				NR_BAND=${11} NR_RSRP=${13} NR_RSRQ=${14} NR_SINR=${15}
+				;;
 			esac
 			;;
 		LTE)
+			S_MCC=$3 S_MNC=$4
 			S_PCI=$6 S_EAR=$7 S_BAND=$8 S_RSRP=${12} S_RSRQ=${13} S_RSSI=${14} S_SINR=${15}
+			;;
+		NR5G-NSA)
+			# Do not promote placeholder rows (PCI 65535, RSRP -32768)
+			# or replace the LTE anchor used for locking and CA.
+			[ "$4" -ge 0 ] 2>/dev/null && [ "$4" -le 1007 ] &&
+				[ "$5" -ge -140 ] 2>/dev/null && [ "$5" -le -44 ] &&
+				[ "$9" -gt 0 ] 2>/dev/null || continue
+			NR_BAND=$9 NR_RSRP=$5 NR_RSRQ=$7 NR_SINR=$6
 			;;
 		esac
 	done
@@ -459,7 +503,56 @@ read_serving() {
 	SEARCH|LIMSRV) S_ST=none ;;
 	*) return 1 ;;
 	esac
+	case "$S_MCC:$S_MNC" in
+	[0-9][0-9][0-9]:[0-9][0-9]|[0-9][0-9][0-9]:[0-9][0-9][0-9]) ;;
+	*) S_MCC= S_MNC= ;;
+	esac
 	return 0
+}
+
+# QSPN reports the registered network separately from the SIM provider.
+# COPS? can also supply a name without changing the modem's display format.
+read_operator() {
+	at "$OP_QUERY" 2 || return 1
+	printf '%s\n' "$AT_OUT" | awk -F, -v plmn="$S_MCC$S_MNC" -v query="$OP_QUERY" '
+		/^[[:space:]]*OK[[:space:]]*$/ { ok=1; next }
+		/^[[:space:]]*([+]CM[ES] )?ERROR/ { bad=1; next }
+		{
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+			for (i=1; i<=NF; i++) gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
+		}
+		query == "AT+QSPN" && /^\+QSPN:/ && NF == 5 && $4 == "0" && ("p" $5) == ("p" plmn) {
+			sub(/^\+QSPN:[[:space:]]*/, "", $1)
+			name=($1 == "" || $1 == plmn ? $2 : $1)
+		}
+		query == "AT+COPS?" && $1 ~ /^\+COPS:[[:space:]]*[014]$/ && NF >= 3 && NF <= 4 && $2 ~ /^[01]$/ {
+			name=$3
+		}
+		END {
+			if (ok && !bad && length(name) <= 96 && name !~ /[[:cntrl:]<>]/ && name !~ /^(-|[0-9]+)$/)
+				print name
+		}'
+}
+
+update_operator() {
+	local name
+
+	[ -n "$S_MCC" ] && [ -n "$PORT" ] || return 0
+	case "$S_ST" in lte|other) ;; *) return 0 ;; esac
+	if [ "$OP_KEY" != "$PORT|$S_MCC|$S_MNC" ]; then
+		OP_KEY="$PORT|$S_MCC|$S_MNC" OP_NAME= OP_NEXT=0 OP_QUERY=AT+QSPN
+	fi
+	# At most one optional query per watched tick, after all lock decisions.
+	[ "$STATE" != switching ] && [ -z "$ROLLBACK" ] && [ "$PROTECT" = none ] &&
+		[ ! -f "$TRIAL" ] && watched && [ "$NOW" -ge "$OP_NEXT" ] || return 0
+	name=$(read_operator)
+	if [ -n "$name" ]; then
+		OP_NAME=$name OP_NEXT=$((NOW + 300)) OP_QUERY=AT+QSPN
+	elif [ "$OP_QUERY" = AT+QSPN ]; then
+		OP_QUERY='AT+COPS?'
+	else
+		OP_NAME= OP_NEXT=$((NOW + 60)) OP_QUERY=AT+QSPN
+	fi
 }
 
 # AT helpers remove quotes and spaces. Decode LTE fields per Quectel
@@ -1480,6 +1573,19 @@ write_status() {
 		echo "rsrq=$S_RSRQ"
 		echo "rssi=$S_RSSI"
 		echo "sinr=$S_SINR"
+		if [ "$STATE" != switching ] && { [ "$S_ST" = lte ] || [ "$S_ST" = other ]; }; then
+			echo "mcc=$S_MCC"
+			echo "mnc=$S_MNC"
+			if [ "$OP_KEY" = "$PORT|$S_MCC|$S_MNC" ] && [ -n "$OP_NAME" ]; then
+				printf 'operator=%s\n' "$OP_NAME"
+			fi
+			if [ -n "$NR_BAND" ]; then
+				echo "nr_band=$NR_BAND"
+				echo "nr_rsrp=$NR_RSRP"
+				echo "nr_rsrq=$NR_RSRQ"
+				echo "nr_sinr=$NR_SINR"
+			fi
+		fi
 		echo "priority=$SERVING_IDX"
 		echo "target=$TARGET"
 		echo "count=$N"
@@ -1536,6 +1642,7 @@ write_monitored_status() {
 			CA_SAMPLE="$CA_SAMPLE${NL}ca_last_count=$CA_LAST_COUNT${NL}ca_last_time=$CA_LAST_TIME"
 		fi
 	fi
+	update_operator
 	write_status "$CA_SAMPLE"
 	CA_SAMPLE=
 }

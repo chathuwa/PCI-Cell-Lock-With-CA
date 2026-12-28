@@ -340,6 +340,120 @@ canonical_cells() {
 	expect "$R" '1,400,1'
 }
 
+network_transports() {
+	# Exercise actual at() cleanup rather than the simulated AT function.
+	. "$dir/defs"
+	PEER_INIT="$dir/defs"
+	S_MCC=413 S_MNC=01
+	mmcli() { printf "response: '%s'\n" "$reply"; }
+	qm_at() { printf '%s\r\nOK\r\n' "$reply"; }
+	tty_at() { printf '%s\r\nOK\r\n' "$reply"; }
+	ubus() {
+		[ "$via_ubus" = 1 ] || return 1
+		[ "$1" != list ] || return 0
+		printf '  "response": "%s\\r\\nOK\\r\\n"\n' "$(printf '%s' "$reply" | sed 's/"/\\"/g')"
+	}
+	for via_ubus in 0 1; do
+		for PORT in mm qmodem /dev/test; do
+			OP_QUERY=AT+QSPN
+			reply='+QSPN: "Example Mobile","EX","SIM Name",0,"41301"'
+			expect "$(read_operator)" 'Example Mobile'
+			reply='+QSPN: "00410042","0041","SIM",1,"41301"'
+			expect "$(read_operator)" ''
+			OP_QUERY='AT+COPS?'
+			reply='+COPS: 0,0,"Mobile Partner",7'
+			expect "$(read_operator)" 'Mobile Partner'
+			reply='+COPS: 0,0,"<bad>",7'
+			expect "$(read_operator)" ''
+		done
+	done
+}
+
+network_radio() {
+	at() { AT_OUT=$reply; at_tidy; }
+	reply='+QENG: "servingcell","NOCONN","LTE","FDD",413,01,5F1EA15,252,525,1,5,5,DE10,-90,-11,-59,16'
+	read_serving || return 1
+	expect "$S_ST/$S_MCC/$S_MNC/$S_PCI/$S_EAR/$S_BAND" lte/413/01/252/525/1
+	expect "$S_RSRP/$S_RSRQ/$S_RSSI/$S_SINR" -90/-11/-59/16
+	anchor='+QENG: "servingcell","CONNECT"
++QENG: "LTE","FDD",310,007,5F1EA15,12,1650,3,5,5,DE10,-99,-12,-67,11,9,230,-'
+	reply="$anchor
++QENG:NR5G-NSA,310,007,747,-71,13,-11,627264,78,12,1"
+	read_serving || return 1
+	expect "$S_ST/$S_MCC/$S_MNC/$S_PCI/$S_EAR/$S_BAND" lte/310/007/12/1650/3
+	write_status
+	expect "$(grep '^nr_' "$STATUS")" 'nr_band=78
+nr_rsrp=-71
+nr_rsrq=-11
+nr_sinr=13'
+	reply="$anchor
++QENG:NR5G-NSA,0,000,65535,-32768,-32768,-32768,0,0"
+	read_serving || return 1
+	write_status
+	expect "$(grep '^nr_' "$STATUS")" ''
+	reply='+QENG:servingcell,NOCONN,NR5G-SA,TDD,460,01,9013B004,299,690E0F,633984,78,12,-107,-13,2,1,-'
+	read_serving || return 1
+	expect "$S_ST/$S_MCC/$S_MNC/$S_PCI/$S_EAR" other/460/01//
+	write_status
+	expect "$(grep '^nr_' "$STATUS")" 'nr_band=78
+nr_rsrp=-107
+nr_rsrq=-13
+nr_sinr=2'
+	reply='+QENG:servingcell,SEARCH'
+	read_serving || return 1
+	write_status
+	expect "$(grep -E '^(nr_|mcc=.|mnc=.|operator=.)' "$STATUS")" ''
+}
+
+network_operator() {
+	at() {
+		case "$1" in
+		AT+QCAINFO) AT_OUT=OK; return ;;
+		AT+QSPN) AT_OUT=$qspn ;;
+		'AT+COPS?') AT_OUT=$cops ;;
+		*) return 1 ;;
+		esac
+		echo "$1" >> "$HISTORY"
+		at_tidy "$1"
+	}
+	STATE=locked S_ST=lte S_MCC=413 S_MNC=01 DATA_STATE=up
+	qspn='+QSPN: "Example Mobile","EX","SIM name",0,"41301"'
+	write_monitored_status
+	expect "$(grep -E '^m(cc|nc)=' "$STATUS")" 'mcc=413
+mnc=01'
+	echo "$clock" > "$WANTED"
+	PROTECT=call; write_monitored_status
+	PROTECT=none ROLLBACK=1; write_monitored_status
+	expect "$(cat "$HISTORY" 2>/dev/null)" ''
+	ROLLBACK=; write_monitored_status
+	write_monitored_status
+	expect "$(cat "$HISTORY")" AT+QSPN
+	expect "$(grep '^operator=' "$STATUS")" 'operator=Example Mobile'
+	clock=$((clock + 301))
+	echo "$clock" > "$WANTED"
+	qspn='+QSPN: "","New Name","SIM name",0,"41301"'
+	write_monitored_status
+	expect "$(grep '^operator=' "$STATUS")" 'operator=New Name'
+	# After roaming never display the old operator or the SIM provider.
+	S_MNC=02 cops='+COPS: 0,0,"Visited Network",7'
+	write_monitored_status
+	expect "$(grep '^operator=.' "$STATUS")" ''
+	write_monitored_status
+	expect "$(grep '^operator=' "$STATUS")" 'operator=Visited Network'
+	PORT=another qspn=ERROR cops='+COPS: 0,2,"41302",7'
+	write_monitored_status
+	write_monitored_status
+	write_monitored_status
+	expect "$(grep '^operator=.' "$STATUS")" ''
+	expect "$(cat "$HISTORY")" 'AT+QSPN
+AT+QSPN
+AT+QSPN
+AT+COPS?
+AT+QSPN
+AT+COPS?'
+	expect "$writes/$AT_FAILS/$DATA_STATE" '0/0/up'
+}
+
 ca_active() {
 	echo "$clock" > "$WANTED"
 	reachable=$lock
@@ -856,7 +970,7 @@ for test in backup_failure fallback retry_rollback existing_backup empty_list em
 	pause_during_switch cancel_stale_move \
 	foreign_lock manual_unlock no_backup_release invalid_backup \
 	call_states phone_grace switch_history disabled firmware_pause peer_pause peer_handoff peer_removed single_failure schedules \
-	neighbour_expiry canonical_cells ca_active ca_idle ca_errors ca_main_loop ca_watched_only \
+	neighbour_expiry canonical_cells network_transports network_radio network_operator ca_active ca_idle ca_errors ca_main_loop ca_watched_only \
 	ca_transient ca_noisy ca_last_confirmed ca_no_stale_search \
 	ca_settings ca_target_preference ca_probe_and_loss ca_ranking cell_observations search_from_first search_once \
 	search_guards search_data_failure search_minimum search_skip search_active_secondary \

@@ -8,7 +8,7 @@ release=$(sed -n 's/^PKG_RELEASE:=//p' Makefile)
 ca="$PWD/dist/auto-pci-cell-ca-$version-r$release.apk"
 original="$PWD/dist/auto-pci-cell-0.5.0-r1.apk"
 previous="$PWD/dist/auto-pci-cell-0.6.1-r1.apk"
-upgrade_from=0.8.1-r1
+upgrade_from=0.8.2-r1
 previous_ca="$PWD/dist/auto-pci-cell-ca-$upgrade_from.apk"
 box=$(mktemp -d /tmp/auto-pci-coinstall.XXXXXX)
 trap 'case "$box" in /tmp/auto-pci-coinstall.??????) rm -rf "$box" ;; esac' EXIT
