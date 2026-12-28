@@ -56,6 +56,8 @@ async function render(status = {}, rows = []) {
 	const nodes = contents(page.body[1]);
 	return {
 		heading: nodes.find(el => el?.tag === 'h2')?.body,
+		badgeGroups: nodes.filter(el => el?.attrs?.class === 'apc-badges')
+			.map(el => el.body.filter(Boolean).map(pill => pill.body)),
 		button: nodes.find(el => el?.tag === 'button'),
 		text: nodes.filter(el => typeof el === 'string').join(' '),
 		applied: () => applied, inputs, options
@@ -184,6 +186,15 @@ const aggregated = {
 	serving: 'lte', pci: '175', earfcn: '400', band: '1', rsrp: '-85',
 	ca_state: 'active', ca_count: '3', ca_bandwidth: '45', carriers: carriers.slice(0, 3)
 };
+
+test('app and CA badges can wrap independently of headings and bandwidth', async () => {
+	const page = await render({ ...aggregated, enabled: '1', state: 'locked', data: 'up', ca_target: '4' });
+	assert.deepEqual(page.badgeGroups, [
+		['ON', 'Locked', 'Last check · Data working'],
+		['3CA active', 'Minimum 4CA · Below target']
+	]);
+	assert.match(page.text, /Total active bandwidth 45 MHz/);
+});
 
 test('LTE aggregation shows the active count, total and each carrier without adding controls', async () => {
 	for (const [count, mhz] of [[2, '35'], [3, '45'], [4, '50']]) {

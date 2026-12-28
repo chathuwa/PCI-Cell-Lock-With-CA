@@ -14,14 +14,17 @@ var callClear = rpc.declare({ object: 'auto-pci-cell', method: 'clear_history', 
 var REPO = 'https://github.com/chathuwa/PCI-Cell-Lock-With-CA';
 
 var CSS = '\
-.apc { --apc-ok:#16a34a; --apc-warn:#d97706; --apc-bad:#dc2626; --apc-info:#2563eb; --apc-line:rgba(127,127,127,.28); --apc-soft:rgba(127,127,127,.08); margin-bottom:1.5em; }\
-.apc-head { display:flex; flex-wrap:wrap; align-items:center; gap:.75em; margin-bottom:1em; }\
-.apc-head h2 { margin:0; padding:0; border:0; font-size:1.4em; }\
+.apc { --apc-ok:#16a34a; --apc-warn:#d97706; --apc-bad:#dc2626; --apc-info:#2563eb; --apc-line:rgba(127,127,127,.28); --apc-soft:rgba(127,127,127,.08); margin-bottom:1.5em; min-width:0; container:apc / inline-size; }\
+.apc-head, .apc-title.apc-ca { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-start; gap:.625em 1em; line-height:1.4; margin-bottom:1em; }\
+.apc-head h2 { margin:0; padding:0; border:0; font-size:1.4em; line-height:1.3; }\
+.apc-head > *, .apc-ca > * { min-width:0; max-width:100%; white-space:normal; overflow-wrap:anywhere; }\
+.apc-badges { display:flex; flex:0 0 auto; flex-wrap:wrap; align-items:center; gap:.5em; }\
+.apc-badges .apc-pill { flex:0 0 auto; box-sizing:border-box; max-width:100%; white-space:normal; line-height:1.45; text-align:center; }\
 .apc-time { margin-left:auto; opacity:.65; font-size:.85em; }\
 .apc-pill { display:inline-block; padding:.2em .7em; border-radius:999px; font-size:.82em; font-weight:600; color:#fff; background:#6b7280; white-space:nowrap; }\
 .apc-pill.ok { background:var(--apc-ok); } .apc-pill.warn { background:var(--apc-warn); } .apc-pill.bad { background:var(--apc-bad); } .apc-pill.info { background:var(--apc-info); }\
-.apc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:.75em; margin-bottom:1em; }\
-.apc-card { border:1px solid var(--apc-line); border-radius:10px; background:var(--apc-soft); padding:.9em 1em; min-width:0; }\
+.apc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:.75em; margin-bottom:1em; }\
+.apc-card { border:1px solid var(--apc-line); border-radius:10px; background:var(--apc-soft); padding:.9em 1em; min-width:0; overflow-wrap:anywhere; }\
 .apc-card h4 { margin:0 0 .5em; padding:0; border:0; background:none; font-size:.78em; font-weight:600; text-transform:uppercase; letter-spacing:.05em; opacity:.7; }\
 .apc-big { font-size:1.45em; font-weight:700; line-height:1.25; font-variant-numeric:tabular-nums; }\
 .apc-sub { margin-top:.3em; font-size:.88em; opacity:.8; font-variant-numeric:tabular-nums; }\
@@ -32,8 +35,9 @@ var CSS = '\
 .apc th { font-size:.78em; text-transform:uppercase; letter-spacing:.04em; opacity:.7; }\
 .apc tr.now td { font-weight:600; background:rgba(37,99,235,.1); }\
 .apc-title { display:flex; align-items:center; justify-content:space-between; font-size:1em; font-weight:600; margin:1em 0 .5em; }\
-.apc-title.apc-ca { flex-wrap:wrap; justify-content:flex-start; gap:.5em; }\
 .apc-ca-total { margin-left:auto; font-variant-numeric:tabular-nums; }\
+@container apc (max-width:50em) { .apc-badges { flex-basis:100%; order:1; } }\
+@container apc (max-width:30em) { .apc-time, .apc-ca-total { flex-basis:100%; order:2; margin-left:0; } }\
 .apc-foot { text-align:center; font-size:.85em; opacity:.7; margin:1.5em 0 .5em; }\
 .apc-move { padding:0 .6em !important; min-width:0 !important; }\
 .apc-empty { padding:.9em 1em; opacity:.7; }\
@@ -42,8 +46,8 @@ var CSS = '\
 ';
 
 var PHONE_CSS = '@keyframes apc-amber-pulse{0%,100%{opacity:1;transform:scale(1);box-shadow:0 0 0 0 rgba(234,179,8,0.55)}50%{opacity:0.35;transform:scale(0.86);box-shadow:0 0 0 4px rgba(234,179,8,0)}}@keyframes apc-rj11-rock{0%,100%{transform:rotate(0deg)}15%{transform:rotate(-3.4deg)}30%{transform:rotate(3.4deg)}45%{transform:rotate(-2.8deg)}60%{transform:rotate(2.8deg)}75%{transform:rotate(-1.5deg)}}@keyframes apc-rj11-wave-in{0%,100%{opacity:0.18}35%,65%{opacity:1}}@keyframes apc-rj11-wave-out{0%,20%,100%{opacity:0.1}55%,80%{opacity:0.95}}@keyframes apc-rj11-key-blink{0%,100%{fill:#8e96a0;r:3.3px}50%{fill:#eab308;r:4.1px}}.apc-rj11-widget{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;min-width:118px;user-select:none}.apc-rj11-svg{width:90px;height:62px;overflow:visible;display:block}.apc-rj11-phone{transform-origin:90px 85px}.apc-rj11-base{fill:#393e46;stroke:#8e96a0;stroke-width:2.6;stroke-linejoin:round}.apc-rj11-plunger{fill:#8e96a0;transition:transform 0.22s ease}.apc-rj11-key{fill:#8e96a0;transition:fill 0.15s ease}.apc-rj11-cord{fill:none;stroke:#8e96a0;stroke-width:2.6;stroke-dasharray:4 4.5;stroke-linecap:round}.apc-rj11-handset{transform-origin:90px 34px;transition:transform 0.24s cubic-bezier(0.34,1.56,0.64,1)}.apc-rj11-handset-path{fill:#57606a;stroke:#9ca3af;stroke-width:2.6;stroke-linejoin:round;transition:fill 0.2s ease,stroke 0.2s ease}.apc-rj11-wave{fill:none;stroke:#c58e11;stroke-width:3;stroke-linecap:round;opacity:0;transition:opacity 0.18s ease}.apc-rj11-widget.st-dialtone .apc-rj11-handset,.apc-rj11-widget.st-dialing .apc-rj11-handset,.apc-rj11-widget.st-calling .apc-rj11-handset,.apc-rj11-widget.st-connected .apc-rj11-handset{transform:translate(-3px,-11px) rotate(-11deg)}.apc-rj11-widget.st-dialtone .apc-rj11-handset-path,.apc-rj11-widget.st-dialing .apc-rj11-handset-path,.apc-rj11-widget.st-calling .apc-rj11-handset-path,.apc-rj11-widget.st-connected .apc-rj11-handset-path{fill:#c58e11;stroke:#cbd5e1}.apc-rj11-widget.st-dialtone .apc-rj11-plunger,.apc-rj11-widget.st-dialing .apc-rj11-plunger,.apc-rj11-widget.st-calling .apc-rj11-plunger,.apc-rj11-widget.st-connected .apc-rj11-plunger{transform:translateY(-2.5px)}.apc-rj11-widget.st-dialing .apc-rj11-key.k1{animation:apc-rj11-key-blink 1.2s infinite 0.0s}.apc-rj11-widget.st-dialing .apc-rj11-key.k5{animation:apc-rj11-key-blink 1.2s infinite 0.25s}.apc-rj11-widget.st-dialing .apc-rj11-key.k9{animation:apc-rj11-key-blink 1.2s infinite 0.5s}.apc-rj11-widget.st-dialing .apc-rj11-key.k3{animation:apc-rj11-key-blink 1.2s infinite 0.75s}.apc-rj11-widget.st-dialing .apc-rj11-key.k7{animation:apc-rj11-key-blink 1.2s infinite 1.0s}.apc-rj11-widget.st-ringing .apc-rj11-phone{animation:apc-rj11-rock 0.55s infinite ease-in-out}.apc-rj11-widget.st-ringing .apc-rj11-wave.w-inner{animation:apc-rj11-wave-in 0.9s infinite ease-in-out}.apc-rj11-widget.st-ringing .apc-rj11-wave.w-outer{animation:apc-rj11-wave-out 0.9s infinite ease-in-out}.apc-rj11-pill{margin-top:4px;display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;background:rgba(127,127,127,0.12);border:1px solid rgba(127,127,127,0.24);font-size:0.74em;font-weight:600;line-height:1.32;white-space:nowrap}.apc-rj11-dot{width:6.5px;height:6.5px;border-radius:50%;background:#22c55e;flex-shrink:0}.apc-rj11-widget.st-off .apc-rj11-dot{background:#6b7280}.apc-rj11-widget.st-dialtone .apc-rj11-dot,.apc-rj11-widget.st-dialing .apc-rj11-dot,.apc-rj11-widget.st-calling .apc-rj11-dot,.apc-rj11-widget.st-ringing .apc-rj11-dot,.apc-rj11-widget.st-connected .apc-rj11-dot{background:#eab308;animation:apc-amber-pulse 1.15s infinite ease-in-out}.apc-rj11-peer{margin-top:2px;font-size:0.73em;font-weight:600;font-variant-numeric:tabular-nums;font-family:monospace;opacity:0.86;line-height:1.2;max-width:124px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
-	'.apc-card-phone { display:flex; align-items:center; justify-content:space-between; gap:12px; }' +
-	'.apc-card-phone > div:first-child { min-width:0; }';
+	'.apc-card-phone { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }' +
+	'.apc-card-phone > div:first-child { min-width:0; flex:1 1 6em; }';
 
 var CORD_ONHOOK = 'M 42 50 C 20 66, 20 94, 37 108';
 var CORD_OFFHOOK = 'M 38 36 C 17 58, 19 92, 37 108';
@@ -186,9 +190,11 @@ function renderHead(s) {
 
 	return E('div', { 'class': 'apc-head' }, [
 		E('h2', {}, _('Auto Pci Cell with CA')),
-		pill(on ? _('ON') : _('OFF'), on ? 'ok' : ''),
-		pill(st[0], st[1]),
-		data ? pill(_('Last check') + ' · ' + data[0], data[1]) : '',
+		E('div', { 'class': 'apc-badges' }, [
+			pill(on ? _('ON') : _('OFF'), on ? 'ok' : ''),
+			pill(st[0], st[1]),
+			data ? pill(_('Last check') + ' · ' + data[0], data[1]) : ''
+		]),
 		E('span', { 'class': 'apc-time' }, s.updated ? _('Updated') + ' ' + new Date(s.updated * 1000).toLocaleTimeString() : '')
 	]);
 }
@@ -273,8 +279,10 @@ function renderCA(s) {
 	return E('div', {}, [
 		E('div', { 'class': 'apc-title apc-ca' }, [
 			E('span', {}, _('Carrier aggregation (LTE)')),
-			pill(label, kind),
-			renderCATarget(s, count),
+			E('div', { 'class': 'apc-badges' }, [
+				pill(label, kind),
+				renderCATarget(s, count)
+			]),
 			rows.length ? E('span', { 'class': 'apc-ca-total' }, _('Total active bandwidth') + ' ' + (s.ca_bandwidth ? s.ca_bandwidth + ' MHz' : '-')) : ''
 		]),
 		rows.length ? table([ _('Carrier'), _('Band'), 'PCI', 'EARFCN', _('Bandwidth'), 'RSRP', _('Status') ], rows) : ''
