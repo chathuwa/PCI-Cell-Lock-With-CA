@@ -14,6 +14,7 @@ HISTORY=$RUN/history
 G5_AT=/usr/share/5gmodem/atcmd.sh
 MAX_CELLS=5
 WANTED=$RUN/wanted
+TRIAL=$RUN/ca_trial
 MAX_HOLD=900
 STABLE_SECS=600
 NL='
@@ -59,6 +60,13 @@ LAST_LIST_CHECK=0
 S_ST=err
 CA_TARGET=0
 CA_SAMPLE=
+CA_COUNT=
+CA_SEARCH=
+CA_TRIED=0
+CA_VISITED=
+CA_NEXT=
+CA_WAIT=
+CA_SCANS=0
 
 now() {
 	read -r NOW _ < "$UPTIME"
@@ -150,6 +158,7 @@ pick_list() {
 load_cells() {
 	local c IFS=' '
 
+	reset_search
 	N=0
 	LIST_NAME=
 	pick_list
@@ -508,17 +517,56 @@ ca_met() {
 }
 
 sample_ca() {
-	local count
-
+	CA_COUNT=
 	CA_SAMPLE=$(read_ca) || CA_SAMPLE=ca_state=unavailable
 	case "$CA_SAMPLE" in
 	ca_state=active"$NL"*)
-		count=${CA_SAMPLE#*ca_count=}
-		count=${count%%"$NL"*}
+		CA_COUNT=${CA_SAMPLE#*ca_count=}
+		CA_COUNT=${CA_COUNT%%"$NL"*}
+		# Trial readings count for ranking only after data is verified.
+		[ "$1" != trial ] && [ -z "$ROLLBACK" ] || return 0
 		serving_idx
-		[ "$R" -eq 0 ] || ca_peak "$R" "$count"
+		[ "$R" -eq 0 ] || ca_peak "$R" "$CA_COUNT"
 		;;
+	ca_state=inactive*) CA_COUNT=1 ;;
 	esac
+}
+
+reset_search() {
+	CA_SEARCH= CA_TRIED=0 CA_VISITED= CA_NEXT= CA_WAIT= CA_SCANS=0
+	rm -f "$RUN/restart_search"
+}
+
+# A successful PCI lock is only the start of a trial. Use a short observation
+# window for activation and verify data without reconnecting the interface.
+verify_ca_trial() {
+	local start rc
+
+	now
+	start=$NOW
+	SWITCH_RESULT=ca_unknown
+	while :; do
+		other_lock_on && return 1
+		rc=0
+		data_up || rc=$?
+		read_serving && on_cell "$1" && strong || return 1
+		sample_ca trial
+		if [ -n "$CA_COUNT" ]; then
+			if [ "$CA_COUNT" -ge "$CA_TARGET" ]; then
+				if [ "$rc" = 0 ]; then
+					ca_peak "$1" "$CA_COUNT"
+					data_result 0
+					return 0
+				fi
+				SWITCH_RESULT=ca_data
+			elif [ "$SWITCH_RESULT" != ca_data ]; then
+				SWITCH_RESULT=ca_miss
+			fi
+		fi
+		now
+		[ $((NOW - start)) -lt "$PROBE_WAIT" ] || return 1
+		sleep 2
+	done
 }
 
 # Preserve the configured order within each group. For optional moves
@@ -835,6 +883,8 @@ restore_switch() {
 	LOCK_OPEN=0
 	[ "$ROLLBACK" = 0 ] && LOCK_OPEN=1
 	ROLLBACK=
+	rm -f "$TRIAL"
+	[ "$CA_SEARCH" != restoring ] || CA_SEARCH=observing
 	if [ "$TARGET" -gt 0 ]; then
 		STATE=wrong_cell
 		cell_lock "$TARGET"
@@ -849,10 +899,27 @@ restore_switch() {
 	verify_data
 }
 
-go_cell() {
-	local i=$1 reason=$2 from to t0 limit=$VERIFY before
+# A service reload or another controller can interrupt an in-flight trial.
+# Restore only if the same modem port still has our temporary PCI lock.
+recover_trial() {
+	local port temporary previous
 
-	[ "$reason" = probe ] && limit=$PROBE_WAIT
+	IFS='|' read -r port temporary previous < "$TRIAL" || return 1
+	valid_lock "$temporary" && valid_lock "$previous" || return 1
+	read_lock || return 1
+	if [ "$port" = "$PORT" ] && lock_is "$temporary"; then
+		ROLLBACK=$previous
+		CA_SEARCH=restoring
+	else
+		rm -f "$TRIAL"
+		CA_SEARCH=interrupted
+	fi
+}
+
+go_cell() {
+	local i=$1 reason=$2 from to t0 limit=$VERIFY before accepted=0
+
+	case "$reason" in probe|ca_probe) limit=$PROBE_WAIT ;; esac
 	label "$TARGET"
 	from=$R
 	label "$i"
@@ -865,14 +932,38 @@ go_cell() {
 		return 2
 	fi
 	before=$L_VAL
+	if [ "$reason" = ca_probe ]; then
+		cell_lock "$i"
+		if ! { printf '%s|%s|%s\n' "$PORT" "$R" "$before" > "$TRIAL.new" && mv "$TRIAL.new" "$TRIAL"; }; then
+			STATE=lock_unknown
+			log "cannot save the previous lock for a CA trial"
+			return 2
+		fi
+		CA_TRIED=$((CA_TRIED + 1))
+		CA_VISITED="$CA_VISITED $i"
+		CA_SEARCH=testing
+	fi
 	CA_SAMPLE=
 	STATE=switching
 	DETAIL="$to"
 	write_status
 	cell_lock "$i"
-	if set_lock "$R" && wait_on "$i" "$limit"; then
+	if ! set_lock "$R" || ! wait_on "$i" "$limit"; then
+		mark_fail "$i"
+		SWITCH_RESULT=failed
+	elif [ "$reason" = ca_probe ]; then
+		if verify_ca_trial "$i"; then
+			rm -f "$TRIAL"
+			CA_SEARCH=met
+			accepted=1
+		fi
+	else
 		verify_data
-		record "$from" "$to" "$reason" $((NOW - t0)) "$SWITCH_RESULT"
+		accepted=1
+	fi
+	now
+	record "$from" "$to" "$reason" $((NOW - t0)) "$SWITCH_RESULT"
+	if [ "$accepted" = 1 ]; then
 		TARGET=$i
 		RECOVERY=0
 		LIST_CHANGE=0
@@ -884,12 +975,16 @@ go_cell() {
 		ON_TARGET_SINCE=$NOW
 		return 0
 	fi
-	now
-	mark_fail "$i"
-	record "$from" "$to" "$reason" $((NOW - t0)) failed
 	if [ "$3" = rollback ]; then
 		ROLLBACK=$before
-		restore_switch
+		CA_SAMPLE=
+		if [ "$reason" = ca_probe ]; then
+			CA_SEARCH=restoring
+			STATE=lock_unknown
+			is_free && restore_switch
+		else
+			restore_switch
+		fi
 	fi
 	return 1
 }
@@ -1075,26 +1170,26 @@ try_up() {
 		now
 		LAST_PROBE=$NOW
 		PROBE_NEXT=$((${3:-$i} + 1))
+	elif [ "$reason" = ca_probe ]; then
+		now
+		LAST_PROBE=$NOW
 	fi
 	go_cell "$i" "$reason" rollback
 }
 
 read_neighbours() {
-	local l list= i p e r
+	local l list= i p e r ca=$1 scanned=0
 
 	NEIGH_OK=0
 	NEIGH_LIST=
-	if ! at_want 'AT+QENG="neighbourcell"' '+QENG:neighbourcell' 2 ||
-	   ! printf '%s\n' "$AT_OUT" | grep -qx OK; then
-		i=1
-		while [ "$i" -le "$N" ]; do
-			eval "SEEN_$i=0"
-			i=$((i + 1))
-		done
-		return 1
+	if at_want 'AT+QENG="neighbourcell"' '+QENG:neighbourcell' 2 &&
+	   printf '%s\n' "$AT_OUT" | grep -qx OK; then
+		scanned=1
+	else
+		AT_OUT=
 	fi
 	IFS=$NL
-	for l in $AT_OUT; do
+	for l in $AT_OUT $ca; do
 		case "$l" in
 		*+QENG:neighbourcell*)
 			IFS=,
@@ -1104,6 +1199,17 @@ read_neighbours() {
 				list="$list $3:$4:$6"
 				[ "$3:$4" = "$S_EAR:$S_PCI" ] || NEIGH_OK=1
 			fi
+			;;
+		carrier_*=SCC,*,active)
+			# QENG may omit an active secondary. Count it only once per
+			# observation and only when the modem also supplied its RSRP.
+			IFS=,
+			set -- ${l#*=}
+			IFS=$NL
+			[ -n "$6" ] || continue
+			case "$list " in *" $4:$3:"*) continue ;; esac
+			list="$list $4:$3:$6"
+			NEIGH_OK=1
 			;;
 		esac
 	done
@@ -1128,7 +1234,7 @@ read_neighbours() {
 		fi
 		i=$((i + 1))
 	done
-	return 0
+	[ "$scanned" = 1 ] || [ "$NEIGH_OK" = 1 ]
 }
 
 probe_time() {
@@ -1147,6 +1253,85 @@ probe_time() {
 	elif [ "$from" -gt "$to" ]; then
 		[ "$cur" -ge "$from" ] || [ "$cur" -lt "$to" ]
 	fi
+}
+
+# With a live manual target, examine all eligible listed primaries once.
+# Normal priority probing must not move us back to a rejected cell afterwards.
+search_ca() {
+	local i seen fresh=0 first_seen=0 IFS=' '
+
+	CA_NEXT= CA_WAIT= PENDING=0
+	if [ "$PROBE" != 1 ]; then
+		CA_SEARCH=disabled
+		look_up
+		return
+	fi
+	if [ -f "$RUN/restart_search" ]; then
+		reset_search
+	fi
+	if [ "${CA_COUNT:-0}" -ge "$CA_TARGET" ]; then
+		CA_SEARCH=met
+	fi
+	now
+	if [ "$CA_SCANS" = 0 ] || [ $((NOW - LAST_NEIGH)) -ge "$NEIGH_EVERY" ]; then
+		LAST_NEIGH=$NOW
+		if read_neighbours "$CA_SAMPLE"; then
+			CA_SCANS=$((CA_SCANS + 1))
+			[ "$CA_SCANS" -gt 0 ] || CA_SCANS=1
+			fresh=1
+		else
+			CA_SCANS=-1
+		fi
+	fi
+	case "$CA_SEARCH" in met|complete|no_candidates|interrupted) return 0 ;; esac
+	if [ "$N" -lt 2 ]; then
+		CA_SEARCH=no_candidates
+		return 0
+	fi
+	if [ -z "$CA_COUNT" ] || [ "$CA_SCANS" -lt 0 ]; then
+		CA_SEARCH=unavailable
+		return 0
+	fi
+	CA_SEARCH=observing
+	[ "$CA_SCANS" -ge 2 ] || return 0
+	# read_neighbours changes IFS as it parses the AT response.
+	IFS=' '
+	rank_cells
+	for i in $R; do
+		[ "$i" != "$TARGET" ] || continue
+		case " $CA_VISITED " in *" $i "*) continue ;; esac
+		eval "seen=\$SEEN_$i"
+		[ "$seen" -gt 0 ] && ! held "$i" || continue
+		if [ "$seen" = 1 ]; then
+			first_seen=1
+			continue
+		fi
+		label "$i"
+		CA_NEXT=$R
+		if ! probe_time; then
+			CA_SEARCH=scheduled
+			return 0
+		fi
+		now
+		if [ $((NOW - LAST_PROBE)) -lt "$PROBE_EVERY" ]; then
+			CA_SEARCH=waiting
+			CA_WAIT=$((PROBE_EVERY - NOW + LAST_PROBE))
+			return 0
+		fi
+		# A scheduled wait or a call can outlast a neighbour observation.
+		if [ "$fresh" = 0 ]; then
+			LAST_NEIGH=$NOW
+			read_neighbours "$CA_SAMPLE" || { CA_SCANS=-1; CA_SEARCH=unavailable; return 0; }
+			eval "seen=\$SEEN_$i"
+			[ "$seen" -ge 2 ] || return 0
+		fi
+		try_up "$i" ca_probe
+		[ "$PENDING" = 0 ] || CA_SEARCH=protected
+		return 0
+	done
+	[ "$first_seen" = 0 ] || return 0
+	CA_SEARCH=complete
+	[ "$CA_TRIED" -gt 0 ] || CA_SEARCH=no_candidates
 }
 
 look_up() {
@@ -1247,6 +1432,12 @@ write_status() {
 		echo "neighbours=$NEIGH_OK"
 		echo "nearby=$NEIGH_LIST"
 		[ "$CA_TARGET" = 0 ] || echo "ca_target=$CA_TARGET"
+		if [ "$CA_TARGET" != 0 ] && [ -n "$CA_SEARCH" ]; then
+			echo "ca_search=$CA_SEARCH"
+			echo "ca_tried=$CA_TRIED"
+			echo "ca_next=$CA_NEXT"
+			echo "ca_wait=$CA_WAIT"
+		fi
 		printf '%s\n' "${1:-ca_state=waiting}"
 		echo "updated=$(date +%s)"
 		while [ "$i" -le "$N" ]; do
@@ -1289,7 +1480,7 @@ turn_off() {
 		set_lock "$saved" || return 1
 		;;
 	esac
-	rm -f "$ORIG" || return 1
+	rm -f "$TRIAL" "$ORIG" || return 1
 	sync
 	[ "$OFF_ACTION" = keep ] || verify_data
 	log "stopped managing the lock (${OFF_ACTION:-restore})"
@@ -1337,6 +1528,9 @@ tick_on() {
 		DATA_SEEN=0
 		phone_state
 		return
+	fi
+	if [ -z "$ROLLBACK" ] && [ -f "$TRIAL" ]; then
+		recover_trial || { STATE=lock_unknown; return; }
 	fi
 	if [ -n "$ROLLBACK" ]; then
 		STATE=lock_unknown
@@ -1447,8 +1641,12 @@ tick_on() {
 	if [ "$f" -gt 0 ] && [ $((NOW - ON_TARGET_SINCE)) -ge "$STABLE_SECS" ]; then
 		eval "FAILS_$TARGET=0"
 	fi
-	[ "$CA_TARGET" = 0 ] || sample_ca
-	look_up
+	if [ "$CA_TARGET" != 0 ]; then
+		sample_ca
+		search_ca
+	else
+		look_up
+	fi
 }
 
 watched() {

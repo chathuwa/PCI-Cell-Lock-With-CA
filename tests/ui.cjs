@@ -10,8 +10,8 @@ const pkgName = 'auto-pci-cell-ca';
 class ListValue {}
 
 // Run the real LuCI view with a small form, DOM and staged UCI store.
-async function render(status = {}, rows = []) {
-	const options = {}, inputs = {}, calls = {};
+async function render(status = {}, rows = [], { readonly = false, restart = () => ({ result: 'ok' }) } = {}) {
+	const options = {}, inputs = {}, calls = {}, requests = [], notifications = [];
 	let applied = false;
 	const uci = {
 		load(pkg) { assert.equal(pkg, pkgName); },
@@ -22,7 +22,7 @@ async function render(status = {}, rows = []) {
 	};
 	const ui = {
 		changes: { apply() { applied = true; } },
-		addNotification() {},
+		addNotification(_, message, kind) { notifications.push([kind, message.body]); },
 		createHandlerFn: (ctx, fn, ...args) => () => fn.apply(ctx, args)
 	};
 	class DynamicList { async parse() {} }
@@ -41,7 +41,7 @@ async function render(status = {}, rows = []) {
 		cfgsections: () => rows.map((_, n) => n)
 	};
 	class FormMap {
-		constructor(pkg) { assert.equal(pkg, pkgName); }
+		constructor(pkg) { assert.equal(pkg, pkgName); this.readonly = readonly; }
 		section() { return section; }
 		async save(callback) {
 			if (inputs.edit) inputs.edit();
@@ -54,7 +54,11 @@ async function render(status = {}, rows = []) {
 	const rpc = {
 		declare({ object, method }) {
 			calls[method] = object;
-			return async () => method === 'ports' ? [] : { running: true, ...status };
+			return async (...args) => {
+				requests.push([method, ...args]);
+				if (method === 'restart_search') return restart();
+				return method === 'ports' ? [] : { running: true, ...status };
+			};
 		}
 	};
 	const view = loadView(x => x, rpc, { extend: x => x }, uci, ui, E,
@@ -64,12 +68,13 @@ async function render(status = {}, rows = []) {
 		: el?.tag ? [el, ...contents(el.body)] : [el];
 	const nodes = contents(page.body[1]);
 	return {
-		calls, styles: page.body[0].body,
+		calls, requests, notifications, styles: page.body[0].body,
 		historyId: nodes.find(el => el?.attrs?.id)?.attrs.id,
 		heading: nodes.find(el => el?.tag === 'h2')?.body,
 		badgeGroups: nodes.filter(el => el?.attrs?.class === 'apcca-badges')
 			.map(el => el.body.filter(Boolean).map(pill => pill.body)),
 		button: nodes.find(el => el?.tag === 'button'),
+		search: nodes.find(el => el?.tag === 'button' && el.body === 'Search again'),
 		text: nodes.filter(el => typeof el === 'string').join(' '),
 		applied: () => applied, inputs, options
 	};
@@ -91,8 +96,8 @@ test('the CA menu, settings, view, RPC calls and permissions are independent of 
 	assert.deepEqual(Object.keys(acl), [grant]);
 	const page = await render();
 	assert.equal(page.heading, entry.title);
-	assert.deepEqual(page.calls, { status: pkgName, ports: pkgName, test_port: pkgName, clear_history: pkgName });
-	for (const [access, methods] of [['read', ['status', 'ports', 'test_port']], ['write', ['clear_history']]]) {
+	assert.deepEqual(page.calls, { status: pkgName, ports: pkgName, test_port: pkgName, clear_history: pkgName, restart_search: pkgName });
+	for (const [access, methods] of [['read', ['status', 'ports', 'test_port']], ['write', ['clear_history', 'restart_search']]]) {
 		const rule = acl[grant][access];
 		assert.deepEqual(rule.uci, [pkgName]);
 		assert.deepEqual(rule.ubus, { [pkgName]: methods });
@@ -289,6 +294,8 @@ test('the General tab defaults to Auto and offers 2CA, 3CA and 4CA as preference
 	assert.equal(target.rmempty, false);
 	assert.deepEqual(target.choices, [['0', 'Auto'], ['2', '2CA'], ['3', '3CA'], ['4', '4CA']]);
 	assert.match(target.description, /primary cells.*minimum.*since router boot.*AT port, PCI and EARFCN.*list order breaks ties.*network.*permanent/i);
+	assert.match(target.description, /Try better cells/);
+	assert.match(options.probe.description, /one pass.*interval.*schedule.*interrupt.*internet/i);
 });
 
 test('the applied minimum is compared with live carrier count including bare OK', async () => {
@@ -321,6 +328,78 @@ test('past CA observations are separate from live status and hidden in Auto or w
 test('CA preference is explained in switch history', async () => {
 	const history = [{ result: 'ok', reason: 'ca_preferred', from: 'open', to: '1/500', secs: '3', time: '10' }];
 	assert.match((await render({ history })).text, /Preferred cell for CA/);
+});
+
+const searching = { ...aggregated, enabled: '1', state: 'locked', ca_target: '4', ca_tried: '1' };
+
+test('one-pass progress explains delays, testing and restoring without changing the live badges', async () => {
+	for (const [ca_search, expected] of [
+		['observing', /checking.*neighbours/i], ['scheduled', /scheduled.*window/i],
+		['waiting', /next try in 37 s/i], ['protected', /calls.*SMS/i],
+		['testing', /testing primary cell.*115\/1650/i], ['restoring', /restoring.*previous lock/i],
+		['disabled', /turn on.*Try better cells/i], ['unavailable', /valid CA reading/i]
+	]) {
+		const switching = ['testing', 'restoring'].includes(ca_search);
+		const page = await render({ ...searching, state: switching ? 'switching' : 'locked', ca_search, ca_next: '115/1650', ca_wait: '37' });
+		assert.match(page.text, expected);
+		assert.equal(page.search, undefined);
+		if (ca_search === 'waiting') {
+			assert.match(page.text, /3CA active Minimum 4CA · Below target.*Total active bandwidth 45 MHz.*CA search.*115\/1650.*Alternatives tried 1.*Primary B1/);
+		} else {
+			assert.doesNotMatch(page.text, /37 s/);
+		}
+	}
+});
+
+test('a stopped search can be restarted only below target with an active writable lock', async () => {
+	const stopped = { ...searching, ca_search: 'met' };
+	for (const [ca_search, expected] of [
+		['met', /stopped.*reached.*earlier/i], ['complete', /complete.*no reachable.*target/i],
+		['no_candidates', /no other eligible.*nearby/i], ['interrupted', /stopped.*lock changed/i]
+	]) {
+		const page = await render({ ...stopped, ca_search });
+		assert.match(page.text, /3CA active Minimum 4CA · Below target/);
+		assert.match(page.text, expected);
+		assert.match(page.text, /interrupt.*internet/i);
+		assert.equal(page.search.attrs.type, 'button');
+	}
+	assert.ok((await render({ ...stopped, ca_state: 'inactive', ca_count: '', carriers: [] })).search);
+	assert.equal((await render(stopped, [], { readonly: true })).search, undefined);
+	for (const status of [
+		{ ca_target: '3' }, { ca_state: 'unavailable' }, { serving: 'none' }, { state: 'switching' },
+		{ state: 'recovery' }, { state: 'other_lock' }, { state: 'peer_lock' }
+	]) assert.equal((await render({ ...stopped, ...status })).search, undefined);
+	for (const status of [{ ca_target: '0' }, { enabled: '0' }, { running: false }, { state: 'peer_lock' }])
+		assert.doesNotMatch((await render({ ...stopped, ...status })).text, /CA search|Search again|Alternatives tried/);
+});
+
+test('Search again requests one pass without saving settings and handles declined or failed requests', async () => {
+	const stopped = { ...searching, ca_search: 'complete' };
+	const page = await render(stopped);
+	await page.search.attrs.click({ currentTarget: page.search });
+	assert.deepEqual(page.requests, [['status'], ['ports'], ['restart_search']]);
+	assert.equal(page.applied(), false);
+	assert.equal(page.search.disabled, true);
+	assert.match(page.search.textContent, /requested/i);
+	for (const restart of [() => ({ result: 'error' }), () => { throw new Error('offline'); }]) {
+		const error = await render(stopped, [], { restart });
+		await error.search.attrs.click({ currentTarget: error.search });
+		assert.equal(error.search.disabled, false);
+		assert.equal(error.notifications[0][0], 'warning');
+	}
+});
+
+test('CA search history distinguishes target, lock, reading and data outcomes', async () => {
+	for (const [result, expected] of [
+		['ok', /target reached/i], ['failed', /could not lock/i], ['ca_miss', /target not reached/i],
+		['ca_unknown', /CA reading unavailable/i], ['ca_data', /data failed or unverified/i]
+	]) {
+		const history = [{ result, reason: 'ca_probe', from: '1/400', to: '2/500', secs: '3', time: '10' }];
+		const { text } = await render({ history });
+		assert.match(text, /tested cell for CA/i);
+		assert.match(text, expected);
+		assert.doesNotMatch(text, /ca_probe|ca_miss|ca_unknown|ca_data/);
+	}
 });
 
 test('history distinguishes a failed lock from data checks after a switch', async () => {

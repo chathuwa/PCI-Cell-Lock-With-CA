@@ -9,7 +9,7 @@
 		},
 		"write": {
 			"ubus": {
-				"auto-pci-cell-ca": [ "clear_history" ]
+				"auto-pci-cell-ca": [ "clear_history", "restart_search" ]
 			},
 			"uci": [ "auto-pci-cell-ca" ]
 		}

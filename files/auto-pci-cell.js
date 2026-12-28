@@ -11,6 +11,7 @@ var callStatus = rpc.declare({ object: PKG, method: 'status', expect: {} });
 var callPorts = rpc.declare({ object: PKG, method: 'ports', expect: { ports: [] } });
 var callTest = rpc.declare({ object: PKG, method: 'test_port', params: [ 'port' ], expect: {} });
 var callClear = rpc.declare({ object: PKG, method: 'clear_history', expect: {} });
+var callRestartSearch = rpc.declare({ object: PKG, method: 'restart_search', expect: {} });
 
 var REPO = 'https://github.com/chathuwa/PCI-Cell-Lock-With-CA';
 
@@ -37,6 +38,9 @@ var CSS = '\
 .apcca tr.now td { font-weight:600; background:rgba(37,99,235,.1); }\
 .apcca-title { display:flex; align-items:center; justify-content:space-between; font-size:1em; font-weight:600; margin:1em 0 .5em; }\
 .apcca-ca-total { margin-left:auto; font-variant-numeric:tabular-nums; }\
+.apcca-search { display:flex; flex-wrap:wrap; align-items:center; gap:.5em 1em; margin:0 0 1em; font-size:.9em; line-height:1.45; font-variant-numeric:tabular-nums; }\
+.apcca-search > div { flex:1 1 25em; min-width:0; overflow-wrap:anywhere; }\
+.apcca-search small { display:block; opacity:.8; }\
 @container apcca (max-width:50em) { .apcca-badges { flex-basis:100%; order:1; } }\
 @container apcca (max-width:30em) { .apcca-time, .apcca-ca-total { flex-basis:100%; order:2; margin-left:0; } }\
 .apcca-foot { text-align:center; font-size:.85em; opacity:.7; margin:1.5em 0 .5em; }\
@@ -136,6 +140,29 @@ var RESULTS = {
 	data_unknown: [ _('Switched, data unverified'), 'warn' ]
 };
 
+var CA_RESULTS = {
+	ok: [ _('Target reached'), 'ok' ],
+	failed: [ _('Could not lock'), 'bad' ],
+	ca_miss: [ _('Target not reached'), 'warn' ],
+	ca_unknown: [ _('CA reading unavailable'), 'warn' ],
+	ca_data: [ _('Data failed or unverified'), 'warn' ]
+};
+
+var CA_SEARCH = {
+	observing: _('Checking which listed neighbours are reachable'),
+	scheduled: _('Waiting for the scheduled search window'),
+	waiting: _('Waiting for the next try'),
+	protected: _('Waiting for calls or SMS to finish'),
+	testing: _('Testing primary cell'),
+	complete: _('Pass complete. No reachable cell met the target'),
+	interrupted: _('Stopped because the modem lock changed during a trial'),
+	no_candidates: _('Stopped. No other eligible listed cells are nearby'),
+	met: _('Stopped after reaching the target'),
+	disabled: _('Turn on “Try better cells” under Timing to search.'),
+	unavailable: _('Waiting for a valid CA reading or neighbour scan'),
+	restoring: _('Restoring the previous lock')
+};
+
 var CELL_STATES = {
 	active: [ _('Active'), 'ok' ],
 	available: [ _('Available'), 'info' ],
@@ -153,6 +180,7 @@ var REASONS = {
 	cell_lost: _('Cell lost'),
 	higher_returned: _('Better cell returned'),
 	ca_preferred: _('Preferred cell for CA'),
+	ca_probe: _('Tested cell for CA'),
 	probe: _('Tried better cell'),
 	all_cells_lost: _('All cells lost'),
 	cell_returned: _('Cell returned'),
@@ -240,7 +268,47 @@ function renderCATarget(s, count) {
 	return count >= target ? pill(label + _('Reached'), 'info') : pill(label + _('Below target'), 'warn');
 }
 
-function renderCA(s) {
+function restartSearch(ev) {
+	var button = ev.currentTarget;
+	button.disabled = true;
+	return callRestartSearch().then(function(reply) {
+		if (reply.result != 'ok')
+			throw new Error(reply.error || _('The service did not accept the request.'));
+		button.textContent = _('Search requested');
+	}).catch(function(e) {
+		button.disabled = false;
+		ui.addNotification(null, E('p', {}, _('Could not restart the CA search.') + ' ' + e.message), 'warning');
+	});
+}
+
+function renderCASearch(s, map, count) {
+	var target = caTarget(s), state = s.ca_search, message = CA_SEARCH[state];
+	if (!target || !s.running || s.enabled != '1' || !message ||
+	    (s.state != 'locked' && state != 'testing' && state != 'restoring'))
+		return '';
+
+	var stopped = state == 'complete' || state == 'no_candidates' || state == 'met' || state == 'interrupted';
+	var below = count != null && count < target;
+	var canRestart = stopped && below && s.state == 'locked' && !map.readonly;
+	if (state == 'met' && below)
+		message = _('Stopped when the target was reached earlier');
+	if (state == 'waiting' && +s.ca_wait > 0)
+		message = _('Next try in') + ' ' + s.ca_wait + ' s';
+	if (s.ca_next && !stopped && state != 'restoring')
+		message += (state == 'testing' ? ' ' : ' · ' + _('PCI/EARFCN') + ' ') + s.ca_next;
+	if (+s.ca_tried > 0)
+		message += ' · ' + _('Alternatives tried') + ' ' + s.ca_tried;
+
+	return E('div', { 'class': 'apcca-search' }, [
+		E('div', {}, [
+			E('strong', {}, _('CA search') + ' · '), message,
+			canRestart ? E('small', {}, _('Each try briefly interrupts internet access.')) : ''
+		]),
+		canRestart ? E('button', { 'class': 'btn cbi-button', 'type': 'button', 'click': restartSearch }, _('Search again')) : ''
+	]);
+}
+
+function renderCA(s, map) {
 	var label, kind = '', carriers = [], secondary = 0, count = null;
 	var active = s.ca_state == 'active' && +s.ca_count > 1;
 
@@ -287,6 +355,7 @@ function renderCA(s) {
 			]),
 			rows.length ? E('span', { 'class': 'apcca-ca-total' }, _('Total active bandwidth') + ' ' + (s.ca_bandwidth ? s.ca_bandwidth + ' MHz' : '-')) : ''
 		]),
+		renderCASearch(s, map, count),
 		rows.length ? table([ _('Carrier'), _('Band'), 'PCI', 'EARFCN', _('Bandwidth'), 'RSRP', _('Status') ], rows) : ''
 	]);
 }
@@ -378,7 +447,7 @@ function renderNearby(s, map) {
 
 function renderHistory(s) {
 	var rows = (s.history || []).slice().reverse().map(function(h) {
-		var result = RESULTS[h.result] || [ h.result || '-', 'warn' ];
+		var result = (h.reason == 'ca_probe' ? CA_RESULTS : RESULTS)[h.result] || [ h.result || '-', 'warn' ];
 		return E('tr', {}, [
 			E('td', {}, new Date(h.time * 1000).toLocaleString()),
 			E('td', {}, h.from),
@@ -416,7 +485,7 @@ function renderAll(s, map) {
 	else {
 		if (s.state == 'other_lock')
 			content.push(E('p', { 'class': 'apcca-warn' }, _('Auto Pci Cell with CA pauses lock changes while the firmware’s PCI lock is on.')));
-		content.push(renderCards(s), renderCA(s));
+		content.push(renderCards(s), renderCA(s, map));
 	}
 
 	content.push(E('div', { 'class': 'apcca-title' }, _('Cells')), renderCells(s));
@@ -468,7 +537,7 @@ return view.extend({
 		o.value('clear', _('Remove the 4G lock'));
 
 		o = s.taboption('general', form.ListValue, 'ca_target', _('LTE carrier aggregation target'),
-			_('Auto follows list order. With locking on, the app prefers listed primary cells that have reached the selected minimum. It uses the highest carrier count seen since router boot for each AT port, PCI and EARFCN. List order breaks ties. The network decides how many carriers are active and for how long. The app cannot force permanent CA.'));
+			_('Auto follows list order. With locking on, the app prefers listed primary cells that reached the minimum since router boot on the same AT port, PCI and EARFCN. List order breaks ties. Enable “Try better cells” under Timing to search. The network controls carrier count and duration. The app cannot force permanent CA.'));
 		o.value('0', _('Auto'));
 		o.value('2', '2CA');
 		o.value('3', '3CA');
@@ -520,7 +589,7 @@ return view.extend({
 		num('timing', 'retry_delay', _('Wait before retrying a failed cell (s)'), _('Doubles after each failure, up to 15 minutes.'), 10, 900, 60);
 		num('timing', 'neighbour_interval', _('Read neighbour list every (s)'), null, 5, 600, 30);
 		o = s.taboption('timing', form.Flag, 'probe', _('Try better cells'),
-			_('Locks a better cell to see if it works, on top of watching the neighbour list. Each failed try drops the internet until the modem is back on the current cell.'));
+			_('Auto tries higher priority cells. For a CA target, the app makes one pass through reachable listed cells using the interval and schedule below. Each try briefly interrupts internet access.'));
 		o.default = '1';
 		num('timing', 'probe_interval', _('Try a better cell every (s)'), null, 60, 3600, 300).depends('probe', '1');
 		num('timing', 'probe_timeout', _('Time allowed for each try (s)'), null, 5, 120, 12).depends('probe', '1');

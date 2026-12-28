@@ -136,6 +136,27 @@ grep -qx 'reload auto-pci-cell-ca' "$box/params"
 	grep -q 'pidof auto-pci-ca ' "$box/rpcd"
 )
 
+# A manual restart requests a new pass without bypassing protection or writing
+# a lock directly from rpcd. A pending search cannot be restarted by polling.
+sed '/^\. .*jshn.sh/d' "$box/data/usr/libexec/rpcd/auto-pci-cell-ca" > "$box/plugin"
+mkdir "$box/run"
+rpc_call() {
+	APC_RUN="$box/run" APC_PEER_ORIG="$box/peer" sh "$box/plugin" "$@"
+}
+rpc_call list | grep -q '"restart_search"' || fail 'missing search RPC'
+for state in testing waiting observing; do
+	printf 'enabled=1\nstate=locked\nca_target=4\nca_search=%s\n' "$state" > "$box/run/status"
+	rpc_call call restart_search >/dev/null
+	test ! -e "$box/run/restart_search"
+done
+printf 'enabled=1\nstate=locked\nca_target=4\nca_search=complete\n' > "$box/run/status"
+touch "$box/peer"
+rpc_call call restart_search >/dev/null
+test ! -e "$box/run/restart_search"
+rm "$box/peer"
+rpc_call call restart_search | grep -q '"ok"' || fail 'failed to enqueue a new search'
+test -f "$box/run/restart_search"
+
 # Simulate Auto Pci Cell taking control while a QModem command waits for the port.
 for program in daemon rpcd; do
 	sed "s|/var/lock|$box/locks|g" "$box/$program" > "$box/queued"

@@ -28,26 +28,34 @@ Only the registered LTE primary and active LTE secondary carriers count toward t
 
 ### Choose a CA target
 
-Under **Settings → General → LTE carrier aggregation target**, choose **Auto**, **2CA**, **3CA** or **4CA**, then **Save & Apply**. Auto uses your usual list order. With automatic locking on, a manual choice is a minimum. For example, 4CA meets a 3CA target. LuCI shows the actual active count and whether the target is currently met.
+1. In **Services → Auto Pci Cell with CA**, add the PCI and EARFCN pairs you want to allow and enable automatic locking.
+2. Under **Settings → General → LTE carrier aggregation target**, choose **2CA**, **3CA** or **4CA**. This is a minimum. For example, a 4CA connection meets a 3CA target. Select **Auto** for ordinary priority-based locking.
+3. Under **Timing**, enable **Try better cells**, set the interval and any permitted hours, then select **Save & Apply**. **Each trial briefly interrupts internet access.** With this option off, the app still monitors CA and can prefer previously successful cells during normal switching.
 
-The app prefers listed primary cells that reached the minimum on this AT port since the router booted. Your list order breaks ties and applies when no cell has met the target. The app learns from the cells it serves during normal operation. Existing neighbour checks, scheduled probes and signal-loss recovery use that preference without rewriting your lists. The choice survives a reboot, and the app learns the cells again after boot.
+### How the search works
+
+If your first-choice cell shows **3CA active** and you choose **4CA**, the app can now test lower-priority entries even when no cell has reached 4CA before. It checks the active list against two observations of nearby cells or active secondary carriers with sufficient signal. By default, observations are 30 seconds apart and successive trials start at least 5 minutes apart. The search respects the scheduled hours, calls, SMS protection and the other app's lock.
+
+Each eligible alternative is tried **once per pass**. The app starts with cells that previously met the target, then follows your list order. It waits for a usable lock and checks for active LTE carriers on that primary while testing the mobile data connection. The trial must reach the minimum and pass the data check. Otherwise the app restores the previous lock before trying another entry. **Recent switches** shows the outcome.
+
+The search stops when the target is reached or the available alternatives are exhausted. A later drop in carrier count does not restart it. When below target, choose **Search again** to request another pass with the same timing safeguards. Restarting the service, applying configuration changes or changing the active timed list starts a new pass. Signal-loss recovery remains available after the search stops.
 
 The daemon reads [`AT+QCAINFO`](https://www.quectel.com/content/uploads/2024/05/Quectel_RG50xQRM5xxQ_Series_AT_Commands_Manual_V1.2.pdf#page=110) during regular LTE checks while the page is open and for up to a minute afterward. With a manual target and a managed lock, those checks continue while the page is closed. **Seen since boot** records a past result, even if fewer carriers are active now.
 
-[The mobile network controls secondary carrier activation](https://forums.quectel.com/t/how-can-i-force-my-network-to-carrier-aggregation-mode/9800). The app cannot force an exact count or keep CA permanently active. A temporary drop in CA alone never triggers a reconnect or a search through untested cells.
+[The mobile network controls secondary carrier activation](https://forums.quectel.com/t/how-can-i-force-my-network-to-carrier-aggregation-mode/9800). The app cannot guarantee an exact count or keep CA permanently active. Four listed cells do not guarantee four simultaneous LTE carriers.
 
 ## Install
 
-**Version 0.7.0 installs alongside Auto Pci Cell.** The new package is `auto-pci-cell-ca`. It has its own LuCI page, service, settings, history and saved lock. Installation leaves `auto-pci-cell` and its settings in place. The CA app starts with automatic locking off and an empty list.
+**Version 0.8.0 upgrades the separate CA app from v0.7.0.** The package is `auto-pci-cell-ca`. It has its own LuCI page, service, settings, history and saved lock. Installation leaves `auto-pci-cell` and its settings in place. Fresh installs start with automatic locking off and an empty list. An upgrade keeps your settings, so a manual target with probing enabled can start a search after installation.
 
-On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-ca-0.7.0-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.7.0/auto-pci-cell-ca-0.7.0-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.7.0/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
+On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-ca-0.8.0-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.0/auto-pci-cell-ca-0.8.0-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.0/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
 
     cd /tmp
-    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-ca-0.7.0-r1.apk
+    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-ca-0.8.0-r1.apk
 
 On MyWRT, [build the IPK](#build) and install it with opkg.
 
-    opkg install /tmp/auto-pci-cell-ca_0.7.0-1_all.ipk
+    opkg install /tmp/auto-pci-cell-ca_0.8.0-1_all.ipk
 
 Log out of LuCI and back in. Open **Services → Auto Pci Cell with CA**, add your cells and order them by preference.
 
@@ -55,7 +63,7 @@ Log out of LuCI and back in. Open **Services → Auto Pci Cell with CA**, add yo
 
 Keep both apps installed, but enable automatic locking in only one at a time. Turn off the current app in LuCI, choose **Save & Apply** and wait for it to finish releasing the lock before enabling the other app. The CA app pauses modem polling, lock changes and reconnects while the original app is enabled or has a pending release. It resumes automatically when the original app finishes.
 
-**If you installed CA v0.6.0 or v0.6.1**, those builds used the original package name. Installing v0.7.0 leaves that older build in place, so you may see two entries called **Auto Pci Cell with CA**. The older page ends in `/auto-pci-cell` and the new one ends in `/auto-pci-cell-ca`. Settings are separate and are not copied automatically.
+**If you installed CA v0.6.0 or v0.6.1**, those builds used the original package name. Installing v0.8.0 leaves that older build in place, so you may see two entries called **Auto Pci Cell with CA**. The older page ends in `/auto-pci-cell` and the new one ends in `/auto-pci-cell-ca`. Settings are separate and are not copied automatically.
 
 To restore the original app in that case, back up `/etc/config/auto-pci-cell`, disable locking on the older page and wait until `/etc/auto-pci-cell/original` is gone. Then replace the older package with your original Auto Pci Cell build, such as [v0.5.0](dist/auto-pci-cell-0.5.0-r1.apk). Check the cell list before enabling it. If you already have the original app, leave it installed.
 
@@ -69,7 +77,7 @@ To remove the CA app, turn it off while the modem is reachable and idle. Allow t
 
 ## Trying better cells
 
-The app reads the modem's neighbour list, and if a better cell shows there twice it moves to it. It can also try a better cell at the interval you set, 5 minutes by default. A failed try drops the internet until the modem is back on the current cell, so these tries can be turned off or limited to set times. Moving away from a lost cell and moving back through the neighbour list still work at any time.
+In **Auto**, the app reads the modem's neighbour list, and if a better cell shows there twice it moves to it. It can also try a better cell at the interval you set, 5 minutes by default. A failed try drops the internet until the modem is back on the current cell, so these tries can be turned off or limited to set times. Moving away from a lost cell and moving back through the neighbour list still work at any time.
 
 ## Limits
 

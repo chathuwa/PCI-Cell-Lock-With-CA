@@ -220,15 +220,29 @@ test_port() {
 	json_dump
 }
 
+restart_search() {
+	# Only the daemon changes locks. A new pass uses all normal probe guards.
+	if [ -f "$STATUS" ] && ! peer_lock_on &&
+	   grep -qx 'enabled=1' "$STATUS" && grep -qx 'state=locked' "$STATUS" &&
+	   grep -qx 'ca_target=[234]' "$STATUS" &&
+	   grep -Eq '^ca_search=(complete|no_candidates|met|interrupted)$' "$STATUS" &&
+	   touch "$RUN/restart_search"; then
+		echo '{ "result": "ok" }'
+	else
+		echo '{ "result": "unavailable" }'
+	fi
+}
+
 case "$1" in
 list)
-	echo '{ "status": {}, "ports": {}, "test_port": { "port": "" }, "clear_history": {} }'
+	echo '{ "status": {}, "ports": {}, "test_port": { "port": "" }, "clear_history": {}, "restart_search": {} }'
 	;;
 call)
 	case "$2" in
 	status) status ;;
 	ports) ports ;;
 	test_port) test_port ;;
+	restart_search) restart_search ;;
 	clear_history) [ -f "$HISTORY" ] && : > "$HISTORY"; echo '{ "result": "ok" }' ;;
 	esac
 	;;
