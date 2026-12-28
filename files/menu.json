@@ -1,6 +1,6 @@
 {
 	"admin/services/auto-pci-cell": {
-		"title": "Auto Pci Cell",
+		"title": "Auto Pci Cell with CA",
 		"order": 61,
 		"action": {
 			"type": "view",

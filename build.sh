@@ -45,7 +45,8 @@ Section: luci
 Architecture: all
 Maintainer: perz3us
 License: GPL-2.0-only
-Description: Keeps a Quectel modem on the best 4G cell from a priority list
+Description: Auto Pci Cell with CA
+ Locks a Quectel modem to a preferred 4G cell and monitors carrier aggregation.
 EOC
 echo /etc/config/auto-pci-cell > $IPK/c/conffiles
 printf '#!/bin/sh\n[ -n "$IPKG_INSTROOT" ] || {\n\trm -rf /tmp/luci-indexcache* /tmp/luci-modulecache\n\t/etc/init.d/rpcd reload\n\t/etc/init.d/auto-pci-cell enable\n\t/etc/init.d/auto-pci-cell restart

@@ -1,6 +1,6 @@
 {
 	"luci-app-auto-pci-cell": {
-		"description": "Grant access to Auto Pci Cell",
+		"description": "Grant access to Auto Pci Cell with CA",
 		"read": {
 			"ubus": {
 				"auto-pci-cell": [ "status", "ports", "test_port" ],

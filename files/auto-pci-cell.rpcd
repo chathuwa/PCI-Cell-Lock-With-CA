@@ -8,6 +8,20 @@ HISTORY=$RUN/history
 G5_AT=/usr/share/5gmodem/atcmd.sh
 ORIG=${APC_DATA:-/etc/auto-pci-cell}/original
 
+status_row() {
+	local values="$2," key
+
+	json_select "$1"
+	shift 2
+	json_add_object
+	for key in "$@"; do
+		json_add_string "$key" "${values%%,*}"
+		values=${values#*,}
+	done
+	json_close_object
+	json_select ..
+}
+
 status() {
 	local k v tmp=/tmp/auto-pci-cell.$$
 
@@ -22,23 +36,15 @@ status() {
 	json_add_boolean managed "$([ -f "$ORIG" ] && echo 1 || echo 0)"
 	json_add_string original "$(cat "$ORIG" 2>/dev/null)"
 	json_add_array cells
-	if [ -f "$STATUS" ]; then
-		grep '^cell_' "$STATUS" > "$tmp"
-		while IFS='=' read -r k v; do
-			json_add_object
-			json_add_string pci "${v%%,*}"
-			v=${v#*,}
-			json_add_string earfcn "${v%%,*}"
-			json_add_string state "${v#*,}"
-			json_close_object
-		done < "$tmp"
-		rm -f "$tmp"
-	fi
 	json_close_array
+	json_add_array carriers
+	json_close_array
+	# Read the summary, list and carriers from the same status snapshot.
 	if [ -f "$STATUS" ]; then
 		while IFS='=' read -r k v; do
 			case "$k" in
-			cell_*) ;;
+			cell_*) status_row cells "$v" pci earfcn state ca_met ;;
+			carrier_*) status_row carriers "$v" role band pci earfcn bandwidth rsrp state ;;
 			*) json_add_string "$k" "$v" ;;
 			esac
 		done < "$STATUS"

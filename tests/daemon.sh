@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run from the project root. Exercise the daemon with a simulated modem and clock.
 dir=$(mktemp -d) || exit 1
-trap 'rm -f "$dir/defs" "$dir/phone" "$dir/status" "$dir/history" "$dir/original" "$dir/wanted"; rmdir "$dir"' EXIT
+trap 'rm -f "$dir/defs" "$dir/phone" "$dir/status" "$dir/history" "$dir/original" "$dir/wanted" "$dir"/peak-*; rmdir "$dir"' EXIT
 sed '/^case "\$1" in$/,$d' files/auto-pci-cell > "$dir/defs" || exit 1
 APC_RUN="$dir" APC_DATA="$dir" APC_FXS_STATE="$dir/phone" APC_RJ11_STATE="$dir/none"
 . "$dir/defs"
@@ -34,6 +34,7 @@ at() {
 		esac
 		AT_OUT="+QENG:servingcell,NOCONN,LTE,FDD,1,2,A,$serving,1,2,3,4,-80,-9,-60,10" ;;
 	'AT+QENG="neighbourcell"') AT_OUT=$scan ;;
+	'AT+QCAINFO') AT_OUT=$ca_reply; at_tidy; return ;;
 	'AT+CLCC') AT_OUT=$clcc ;;
 	'AT+CPMS?') AT_OUT='+CPMS:ME,0,20' ;;
 	*) return 1 ;;
@@ -277,13 +278,229 @@ canonical_cells() {
 	expect "$R" '1,400,1'
 }
 
+ca_active() {
+	echo "$clock" > "$WANTED"
+	reachable=$lock
+	startup_target; read_serving; tick_on
+	ca_reply='AT+QCAINFO
++QCAINFO: "PCC",400,75,"LTE BAND 1",1,175,-85,-9,-55,18
++QCAINFO: "SCC",1650,100,"LTE BAND 3",2,115,-91,-11,-62,14,0,-,-
++QCAINFO: "SCC",3650,50,"LTE BAND 8",2,175,-95,-12,-66,13
++QCAINFO: "SCC",427230,2,"NR5G BAND 1",698
++QCAINFO: "SCC",6300,25,"LTE BAND 20",1,41,-32768,-,-,-
+OK'
+	write_monitored_status
+	expect "$(grep '^ca_' "$STATUS")" 'ca_state=active
+ca_count=3
+ca_bandwidth=45'
+	expect "$(grep '^carrier_' "$STATUS")" 'carrier_1=PCC,1,175,400,15,-85,active
+carrier_2=SCC,3,115,1650,20,-91,active
+carrier_3=SCC,8,175,3650,10,-95,active
+carrier_4=SCC,20,41,6300,5,,inactive'
+	expect "$STATE/$TARGET/$writes/$lock" 'locked/1/0/1,400,175'
+	STATE=switching
+	write_status
+	expect "$(grep '^carrier_' "$STATUS")" ''
+}
+
+ca_idle() {
+	S_ST=lte S_PCI=175 S_EAR=400
+	echo "$clock" > "$WANTED"
+	ca_reply='+QCAINFO:PCC,400,6,LTEBAND1,1,175,-83
++QCAINFO:SCC,1300,15,LTEBAND3,1,55,-88
++QCAINFO:SCC,3600,100,LTEBAND8,0,5,-95
+OK'
+	write_monitored_status
+	expect "$(grep '^ca_' "$STATUS")" 'ca_state=inactive
+ca_count=1
+ca_bandwidth=1.4'
+	expect "$(grep '^carrier_2' "$STATUS")" 'carrier_2=SCC,3,55,1300,3,-88,inactive'
+	expect "$(grep '^carrier_3' "$STATUS")" 'carrier_3=SCC,8,5,3600,20,-95,deconfigured'
+	ca_reply=OK
+	write_monitored_status
+	expect "$(grep '^ca_' "$STATUS")" 'ca_state=inactive'
+	expect "$(grep '^carrier_' "$STATUS")" ''
+}
+
+ca_errors() {
+	S_ST=lte S_PCI=175 S_EAR=400 STATE=locked
+	echo "$clock" > "$WANTED"
+	ca_reply='+QCAINFO:PCC,400,75,LTEBAND1,1,175,-83
++QCAINFO:SCC,1300,999,LTEBAND3,2,55,-
+OK'
+	write_monitored_status
+	expect "$(grep '^ca_' "$STATUS")" 'ca_state=active
+ca_count=2'
+	expect "$(grep '^carrier_2' "$STATUS")" 'carrier_2=SCC,3,55,1300,,,active'
+	for ca_reply in '' ERROR '+CME ERROR: 4' 'BUSY' '+QCAINFO:garbage' \
+		'+QCAINFO:PCC,633984,12,NR5GBAND78,299' \
+		'+QCAINFO:SCC,1300,100,LTEBAND3,2,55,-90' \
+		'+QCAINFO:PCC,400,75,LTEBAND1,0,175,-83' \
+		'+QCAINFO:PCC,400,75,LTEBAND1,1,176,-83'; do
+		write_monitored_status
+		expect "$(grep '^ca_' "$STATUS")" 'ca_state=unavailable'
+		expect "$(grep '^carrier_' "$STATUS")" ''
+		expect "$STATE/$AT_FAILS/$writes" locked/0/0
+	done
+}
+
+ca_main_loop() {
+	echo "$clock" > "$WANTED"
+	load_config() { ENABLED=$mode; }
+	reachable=$lock
+	scan='+QENG:neighbourcellintra,LTE,400,175,-10,-75
+OK'
+	ca_reply='+QCAINFO:PCC,400,75,LTEBAND1,1,175,-83
++QCAINFO:SCC,1300,100,LTEBAND3,2,55,-89
++QCAINFO:SCC,3600,50,LTEBAND8,2,41,-90
++QCAINFO:SCC,6300,25,LTEBAND20,2,0,-95
+OK'
+	sleep() {
+		expect "$(grep '^ca_' "$STATUS")" 'ca_state=active
+ca_count=4
+ca_bandwidth=50'
+		expect "$writes/$lock" '0/1,400,175'
+		exit 0
+	}
+	for mode in 0 1; do
+		( main ) || return 1
+	done
+}
+
+ca_watched_only() {
+	at() { echo "$1" >> "$HISTORY"; AT_OUT=OK; }
+	S_ST=lte
+	write_monitored_status
+	echo "$((clock - 60))" > "$WANTED"
+	write_monitored_status
+	echo "$clock" > "$WANTED"
+	S_ST=other; write_monitored_status
+	S_ST=none; write_monitored_status
+	expect "$(grep '^ca_' "$STATUS")" 'ca_state=waiting'
+	S_ST=lte; write_monitored_status
+	expect "$(cat "$HISTORY")" AT+QCAINFO
+	expect "$(grep '^ca_' "$STATUS")" 'ca_state=inactive'
+}
+
+ca_settings() {
+	uci() {
+		[ "$3" = auto-pci-cell.main.ca_target ] || return 1
+		echo "$choice"
+	}
+	for choice in 0 2 3 4; do
+		load_config
+		expect "$CA_TARGET" "$choice"
+	done
+	for choice in '' 1 5 02 invalid; do
+		load_config
+		expect "$CA_TARGET" 0
+	done
+}
+
+ca_target_preference() {
+	add_cell 55 525
+	CA_TARGET=3 PROBE=0
+	lock=1,525,55 reachable=1,525,55
+	scan='+QENG:neighbourcellintra,LTE,400,175,-10,-75
+OK'
+	ca_reply='+QCAINFO:PCC,525,75,LTEBAND1,1,55,-83
++QCAINFO:SCC,1300,100,LTEBAND3,2,115,-89
++QCAINFO:SCC,3600,50,LTEBAND8,2,41,-90
+OK'
+	startup_target; read_serving; tick_on; write_monitored_status
+	expect "$(grep '^ca_target=' "$STATUS")" ca_target=3
+	expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=55,525,active,1'
+	for ca_reply in OK ERROR; do
+		clock=$((clock + 130))
+		read_serving; tick_on; write_monitored_status
+		expect "$TARGET/$writes" 2/0
+	done
+	# A different port or a higher target must not reuse this match.
+	PORT=other
+	ca_met 2; expect "$?" 1
+	PORT=fake CA_TARGET=4
+	ca_met 2; expect "$?" 1
+	CA_TARGET=2
+	ca_met 2; expect "$?" 0
+	# An observed match can outrank the first cell, subject to call protection.
+	lock=1,400,175 reachable=1,400,175
+	startup_target; read_serving
+	SEEN_2=2 clcc='+CLCC:1,0,0,0,0'
+	look_up
+	expect "$PENDING/$writes" 2/0
+	clcc=OK GRACE=0 reachable=1,525,55
+	look_up
+	expect "$lock/$TARGET" '1,525,55/2'
+	expect "$(cut -d'|' -f4 "$HISTORY")" ca_preferred
+	# Auto restores the original order, with no need to edit the list.
+	CA_TARGET=0 SEEN_1=2 reachable=1,400,175
+	look_up
+	expect "$lock/$TARGET" '1,400,175/1'
+}
+
+ca_probe_and_loss() {
+	add_cell 55 525
+	add_cell 66 650
+	ca_peak 3 3
+	CA_TARGET=3 reachable=$lock
+	startup_target; read_serving
+	LAST_NEIGH=$clock PROBE_SCHED=1 PROBE_FROM=00:00 PROBE_TO=00:00
+	look_up
+	expect "$writes" 0
+	PROBE_SCHED=0
+	look_up
+	expect "$lock/$TARGET" '1,400,175/1'
+	expect "$(cut -d'|' -f4 "$HISTORY")" probe
+	expect "$FAILS_3" 1
+	reachable=1,525,55
+	on_loss
+	expect "$lock/$TARGET" '1,525,55/2'
+	clock=$((clock + RETRY))
+	reachable=1,650,66
+	on_loss
+	expect "$lock/$TARGET" '1,650,66/3'
+	expect "$writes" 4
+}
+
+ca_ranking() {
+	add_cell 55 525
+	add_cell 66 650
+	add_cell 77 750
+	CA_TARGET=3 TARGET=4
+	ca_peak 2 4
+	ca_peak 3 3
+	ca_peak 2 2
+	rank_cells better
+	expect "$R" ' 2 3 1'
+	CA_TARGET=4
+	rank_cells better
+	expect "$R" ' 2 1 3'
+	CA_TARGET=3
+	# Preserve the selected minimum across list reordering. Match by pair.
+	N=0
+	add_cell 66 650
+	add_cell 55 525
+	add_cell 175 400
+	add_cell 77 750
+	rank_cells better
+	expect "$R" ' 1 2 3'
+	TARGET=2
+	rank_cells better
+	expect "$R" ' 1'
+	# With no listed match the preference must not create extra probes.
+	PORT=other TARGET=1
+	rank_cells better
+	expect "$R" ''
+}
+
 failed=0
 for test in backup_failure fallback retry_rollback existing_backup empty_list empty_reply delayed_data \
 	pause_during_switch cancel_stale_move \
 	foreign_lock manual_unlock no_backup_release invalid_backup \
 	call_states phone_grace switch_history disabled firmware_pause single_failure schedules \
-	neighbour_expiry canonical_cells; do
-	rm -f "$ORIG" "$FXS_STATE" "$HISTORY" "$STATUS" "$WANTED"
+	neighbour_expiry canonical_cells ca_active ca_idle ca_errors ca_main_loop ca_watched_only \
+	ca_settings ca_target_preference ca_probe_and_loss ca_ranking; do
+	rm -f "$ORIG" "$FXS_STATE" "$HISTORY" "$STATUS" "$WANTED" "$dir"/peak-*
 	if ( "$test" ); then
 		echo "ok $test"
 	else

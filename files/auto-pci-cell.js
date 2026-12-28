@@ -32,6 +32,8 @@ var CSS = '\
 .apc th { font-size:.78em; text-transform:uppercase; letter-spacing:.04em; opacity:.7; }\
 .apc tr.now td { font-weight:600; background:rgba(37,99,235,.1); }\
 .apc-title { display:flex; align-items:center; justify-content:space-between; font-size:1em; font-weight:600; margin:1em 0 .5em; }\
+.apc-title.apc-ca { flex-wrap:wrap; justify-content:flex-start; gap:.5em; }\
+.apc-ca-total { margin-left:auto; font-variant-numeric:tabular-nums; }\
 .apc-foot { text-align:center; font-size:.85em; opacity:.7; margin:1.5em 0 .5em; }\
 .apc-move { padding:0 .6em !important; min-width:0 !important; }\
 .apc-empty { padding:.9em 1em; opacity:.7; }\
@@ -135,9 +137,16 @@ var CELL_STATES = {
 	unknown: [ _('Unknown'), '' ]
 };
 
+var CARRIER_STATES = {
+	active: [ _('Active'), 'ok' ],
+	inactive: [ _('Inactive'), '' ],
+	deconfigured: [ _('Deconfigured'), '' ]
+};
+
 var REASONS = {
 	cell_lost: _('Cell lost'),
 	higher_returned: _('Better cell returned'),
+	ca_preferred: _('Preferred cell for CA'),
 	probe: _('Tried better cell'),
 	all_cells_lost: _('All cells lost'),
 	cell_returned: _('Cell returned'),
@@ -176,7 +185,7 @@ function renderHead(s) {
 	var data = s.running && DATA_CHECKS[s.data];
 
 	return E('div', { 'class': 'apc-head' }, [
-		E('h2', {}, _('Auto Pci Cell')),
+		E('h2', {}, _('Auto Pci Cell with CA')),
 		pill(on ? _('ON') : _('OFF'), on ? 'ok' : ''),
 		pill(st[0], st[1]),
 		data ? pill(_('Last check') + ' · ' + data[0], data[1]) : '',
@@ -207,18 +216,90 @@ function renderCards(s) {
 	]);
 }
 
+function caTarget(s) {
+	return /^[234]$/.test(s.ca_target) ? +s.ca_target : 0;
+}
+
+function renderCATarget(s, count) {
+	var target = caTarget(s);
+	if (!target)
+		return '';
+	var label = _('Minimum') + ' ' + target + 'CA · ';
+	if (s.enabled != '1')
+		return pill(label + _('Locking off'));
+	if (count == null)
+		return pill(label + _('Unknown'));
+	return count >= target ? pill(label + _('Reached'), 'info') : pill(label + _('Below target'), 'warn');
+}
+
+function renderCA(s) {
+	var label, kind = '', carriers = [], secondary = 0, count = null;
+	var active = s.ca_state == 'active' && +s.ca_count > 1;
+
+	if (!s.running)
+		label = _('Service stopped');
+	else if (s.state == 'switching')
+		label = _('Switching cells');
+	else if (s.serving == 'none')
+		label = _('No service');
+	else if (s.serving == 'other')
+		label = _('5G standalone');
+	else if (s.ca_state == 'waiting')
+		label = _('Waiting for modem');
+	else if (s.serving == 'lte' && (active || s.ca_state == 'inactive')) {
+		count = active ? +s.ca_count : 0;
+		label = active ? s.ca_count + 'CA ' + _('active') : _('No active CA');
+		kind = active ? 'ok' : '';
+		carriers = s.carriers || [];
+	}
+	else
+		label = _('Unavailable');
+
+	var rows = carriers.map(function(c) {
+		var primary = c.role == 'PCC';
+		var st = CARRIER_STATES[c.state] || [ _('Unknown'), '' ];
+
+		return E('tr', { 'class': primary ? 'now' : '' }, [
+			E('td', {}, primary ? _('Primary') : _('Secondary') + ' ' + (++secondary)),
+			E('td', {}, c.band ? 'B' + c.band : '-'),
+			E('td', {}, c.pci || '-'),
+			E('td', {}, c.earfcn || '-'),
+			E('td', {}, c.bandwidth ? c.bandwidth + ' MHz' : '-'),
+			E('td', {}, c.rsrp ? c.rsrp + ' dBm' : '-'),
+			E('td', {}, pill(st[0], st[1]))
+		]);
+	});
+
+	return E('div', {}, [
+		E('div', { 'class': 'apc-title apc-ca' }, [
+			E('span', {}, _('Carrier aggregation (LTE)')),
+			pill(label, kind),
+			renderCATarget(s, count),
+			rows.length ? E('span', { 'class': 'apc-ca-total' }, _('Total active bandwidth') + ' ' + (s.ca_bandwidth ? s.ca_bandwidth + ' MHz' : '-')) : ''
+		]),
+		rows.length ? table([ _('Carrier'), _('Band'), 'PCI', 'EARFCN', _('Bandwidth'), 'RSRP', _('Status') ], rows) : ''
+	]);
+}
+
 function renderCells(s) {
+	var target = s.running && s.enabled == '1' && caTarget(s);
+	var heads = [ _('Priority'), 'PCI', 'EARFCN', _('Status') ];
+	if (target)
+		heads.push(target + 'CA ' + _('or more'));
+
 	var rows = (s.cells || []).map(function(c, i) {
 		var st = CELL_STATES[c.state] || [ c.state, '' ];
-
-		return E('tr', { 'class': c.state == 'active' ? 'now' : '' }, [
+		var fields = [
 			E('td', {}, String(i + 1)), E('td', {}, c.pci), E('td', {}, c.earfcn), E('td', {}, pill(st[0], st[1]))
-		]);
+		];
+		if (target)
+			fields.push(E('td', {}, c.ca_met == '1' ? pill(_('Seen since boot'), 'info') : '-'));
+		return E('tr', { 'class': c.state == 'active' ? 'now' : '' }, fields);
 	});
 
 	if (!rows.length)
 		return E('div', { 'class': 'apc-scroll' }, E('div', { 'class': 'apc-empty' }, _('No cells yet. Add them below.')));
-	return table([ _('Priority'), 'PCI', 'EARFCN', _('Status') ], rows);
+	return table(heads, rows);
 }
 
 function cellKey(pci, ear) {
@@ -319,8 +400,9 @@ function clearHistory(ev) {
 function renderAll(s, map) {
 	return [
 		renderHead(s),
-		E('p', { 'class': 'apc-warn', 'style': s.state == 'other_lock' ? '' : 'display:none' }, _('The firmware has its own PCI lock turned on. Auto Pci Cell changes nothing until that lock is turned off, because the two would fight.')),
+		E('p', { 'class': 'apc-warn', 'style': s.state == 'other_lock' ? '' : 'display:none' }, _('Auto Pci Cell with CA pauses lock changes while the firmware’s PCI lock is on.')),
 		renderCards(s),
+		renderCA(s),
 		E('div', { 'class': 'apc-title' }, _('Cells')),
 		renderCells(s),
 		E('div', { 'class': 'apc-title' }, _('Cells the modem can hear')),
@@ -363,6 +445,15 @@ return view.extend({
 		o.value('restore', _('Put back the lock from before the app started'));
 		o.value('keep', _('Keep the current lock'));
 		o.value('clear', _('Remove the 4G lock'));
+
+		o = s.taboption('general', form.ListValue, 'ca_target', _('LTE carrier aggregation target'),
+			_('Auto follows list order. With locking on, the app prefers listed primary cells that have reached the selected minimum. It uses the highest carrier count seen since router boot for each AT port, PCI and EARFCN. List order breaks ties. The network decides how many carriers are active and for how long. The app cannot force permanent CA.'));
+		o.value('0', _('Auto'));
+		o.value('2', '2CA');
+		o.value('3', '3CA');
+		o.value('4', '4CA');
+		o.default = '0';
+		o.rmempty = false;
 
 		o = s.taboption('general', form.ListValue, 'at_port_mode', _('AT port'));
 		o.value('auto', _('Automatic'));
@@ -435,7 +526,7 @@ return view.extend({
 		o.rmempty = false;
 
 		s = m.section(form.GridSection, 'cell', _('Main priority list'),
-			_('Top row is the first choice. Use the arrows or drag rows to change the order. Up to 5 cells. The lock is removed only when every cell on the list has failed.'));
+			_('Auto prefers cells from top to bottom. With a CA target, this order breaks ties. Use the arrows or drag rows to change the order. Up to 5 cells. The lock is removed only when every cell on the list has failed.'));
 		s.anonymous = true;
 		s.addremove = true;
 		s.sortable = true;
@@ -567,7 +658,7 @@ return view.extend({
 				});
 			}, 5);
 			return E('div', {}, [ E('style', {}, CSS + PHONE_CSS), box, node,
-				E('div', { 'class': 'apc-foot' }, E('a', { 'href': REPO, 'target': '_blank', 'rel': 'noopener' }, 'PCI Cell Lock on GitHub')) ]);
+				E('div', { 'class': 'apc-foot' }, E('a', { 'href': REPO, 'target': '_blank', 'rel': 'noopener' }, _('Auto Pci Cell with CA on GitHub'))) ]);
 		});
 	}
 });

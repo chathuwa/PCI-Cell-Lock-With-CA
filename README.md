@@ -1,4 +1,4 @@
-# PCI Cell Lock
+# Auto Pci Cell with CA
 
 Keeps a Quectel modem on your best 4G cell. You make a list of cells in the order you want them, and it moves down the list when a cell loses signal and back up when a better one returns. Made for the Arcadyan AW1000 with an RG500Q EA modem. It works on NoobWRT and MyWRT through ubus at daemon, on OpenWrt with ModemManager through mmcli, with the 5G Modem app through its own AT helper, with QModem through its own AT tool, and straight on the serial port with sms_tool when none of those are there.
 
@@ -18,9 +18,27 @@ The app defers optional moves during detected calls and SMS activity or when it 
 
 It starts at boot and runs without the LuCI page open. It only sends 4G lock commands and never changes 5G locks, bands or network mode.
 
+## Carrier aggregation
+
+Use a [build from source](#build) for this feature. The prebuilt 0.5.0 APK in `dist` predates the monitor.
+
+Open **Services → Auto Pci Cell with CA** and look under **Carrier aggregation (LTE)**. The table shows each carrier's role, band, PCI, EARFCN, bandwidth, RSRP and status. A 15 MHz primary and two active secondary carriers of 20 and 10 MHz appear as **3CA active** with **45 MHz** of total active bandwidth.
+
+Only the registered LTE primary and active LTE secondary carriers count toward the total. Inactive and deconfigured carriers stay visible when reported. A dash marks a missing value, including the total if any active bandwidth is unknown. **No active CA** means the modem reported no active LTE secondary carriers. **Unavailable** means the app could not verify the reading.
+
+### Choose a CA target
+
+Under **Settings → General → LTE carrier aggregation target**, choose **Auto**, **2CA**, **3CA** or **4CA**, then **Save & Apply**. Auto uses your usual list order. With automatic locking on, a manual choice is a minimum. For example, 4CA meets a 3CA target. LuCI shows the actual active count and whether the target is currently met.
+
+The app prefers listed primary cells that reached the minimum on this AT port since the router booted. Your list order breaks ties and applies when no cell has met the target. The app learns from the cells it serves during normal operation. Existing neighbour checks, scheduled probes and signal-loss recovery use that preference without rewriting your lists. The choice survives a reboot, and the app learns the cells again after boot.
+
+The daemon reads [`AT+QCAINFO`](https://www.quectel.com/content/uploads/2024/05/Quectel_RG50xQRM5xxQ_Series_AT_Commands_Manual_V1.2.pdf#page=110) during regular LTE checks while the page is open and for up to a minute afterward. With a manual target and a managed lock, those checks continue while the page is closed. **Seen since boot** records a past result, even if fewer carriers are active now.
+
+[The mobile network controls secondary carrier activation](https://forums.quectel.com/t/how-can-i-force-my-network-to-carrier-aggregation-mode/9800). The app cannot force an exact count or keep CA permanently active. A temporary drop in CA alone never triggers a reconnect or a search through untested cells.
+
 ## Install
 
-Fresh installations start turned off with an empty list. Copy the package to `/tmp` on the router, install it, then log out of LuCI and back in. In **Services → Auto Pci Cell**, add your cells, order them by preference, turn the service on and choose **Save & Apply**. On upgrades, check any existing rows before enabling the service. Older configurations may include sample cells.
+Fresh installations start turned off with an empty list. Copy the package to `/tmp` on the router, install it, then log out of LuCI and back in. In **Services → Auto Pci Cell with CA**, add your cells, order them by preference, turn the service on and choose **Save & Apply**. On upgrades, check any existing rows before enabling the service. Older configurations may include sample cells.
 
 On NoobWRT or OpenWrt with ModemManager, install the APK.
 

@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const read = name => fs.readFileSync(path.join(__dirname, '../files', name), 'utf8');
 const loadView = new Function('_', 'rpc', 'view', 'uci', 'ui', 'E', 'form', 'poll', read('auto-pci-cell.js'));
+class ListValue {}
 
 // Run the real LuCI view with a small form, DOM and staged UCI store.
 async function render(status = {}, rows = []) {
@@ -25,10 +26,11 @@ async function render(status = {}, rows = []) {
 	class DynamicList { async parse() {} }
 	const section = {
 		tab() {},
-		taboption(tab, ...args) { return this.option(...args); },
-		option(type, name) {
+		taboption(tab, ...args) { return Object.assign(this.option(...args), { tab }); },
+		option(type, name, title, description) {
 			return options[name] = {
-				section: this, option: name, value() {}, depends() {},
+				section: this, option: name, type, description, choices: [], depends() {},
+				value(key, label) { this.choices.push([key, label]); },
 				formvalue: () => inputs[name],
 				parse: DynamicList.prototype.parse
 			};
@@ -47,12 +49,13 @@ async function render(status = {}, rows = []) {
 	}
 	const E = (tag, attrs, body) => ({ tag, attrs, body, dataset: {} });
 	const view = loadView(x => x, { declare() {} }, { extend: x => x }, uci, ui, E,
-		{ Map: FormMap, DynamicList }, { add() {} });
+		{ Map: FormMap, DynamicList, ListValue }, { add() {} });
 	const page = await view.render([{ running: true, ...status }, []]);
 	const contents = el => Array.isArray(el) ? el.flatMap(contents)
 		: el?.tag ? [el, ...contents(el.body)] : [el];
 	const nodes = contents(page.body[1]);
 	return {
+		heading: nodes.find(el => el?.tag === 'h2')?.body,
 		button: nodes.find(el => el?.tag === 'button'),
 		text: nodes.filter(el => typeof el === 'string').join(' '),
 		applied: () => applied, inputs, options
@@ -62,6 +65,13 @@ async function render(status = {}, rows = []) {
 const mainCells = n => Array.from({ length: n }, (_, i) =>
 	({ enabled: i ? '1' : '0', pci: String(i + 1), earfcn: '500' }));
 const timed = { list: '0', nearby: '525:175:-80' };
+
+test('the LuCI menu and heading use the CA title on the existing route', async () => {
+	const entry = JSON.parse(read('menu.json'))['admin/services/auto-pci-cell'];
+	assert.equal(entry.title, 'Auto Pci Cell with CA');
+	assert.deepEqual(entry.action, { type: 'view', path: 'auto-pci-cell' });
+	assert.equal((await render()).heading, entry.title);
+});
 
 test('a short timed list cannot bypass the main limit including disabled rows', async () => {
 	const page = await render({ ...timed, cells: mainCells(1) }, mainCells(5));
@@ -162,6 +172,105 @@ test('last data check distinguishes verified, failed and unverified connectivity
 	for (const [data, expected] of [['up', /data.*working/i], ['failed', /data.*failed/i], ['unknown', /data.*unverified/i]])
 		assert.match((await render({ data })).text, expected);
 	assert.doesNotMatch((await render({ data: '' })).text, /data (working|failed|unverified)/i);
+});
+
+const carriers = [
+	{ role: 'PCC', band: '1', pci: '175', earfcn: '400', bandwidth: '15', rsrp: '-85', state: 'active' },
+	{ role: 'SCC', band: '3', pci: '115', earfcn: '1650', bandwidth: '20', rsrp: '-91', state: 'active' },
+	{ role: 'SCC', band: '8', pci: '175', earfcn: '3600', bandwidth: '10', rsrp: '-95', state: 'active' },
+	{ role: 'SCC', band: '20', pci: '0', earfcn: '6300', bandwidth: '5', rsrp: '', state: 'active' }
+];
+const aggregated = {
+	serving: 'lte', pci: '175', earfcn: '400', band: '1', rsrp: '-85',
+	ca_state: 'active', ca_count: '3', ca_bandwidth: '45', carriers: carriers.slice(0, 3)
+};
+
+test('LTE aggregation shows the active count, total and each carrier without adding controls', async () => {
+	for (const [count, mhz] of [[2, '35'], [3, '45'], [4, '50']]) {
+		const page = await render({ ...aggregated, ca_count: String(count), ca_bandwidth: mhz, carriers: carriers.slice(0, count) }, [carriers[0]]);
+		assert.match(page.text, new RegExp('Carrier aggregation.*' + count + 'CA active.*Total active bandwidth ' + mhz + ' MHz'));
+		assert.match(page.text, /Primary B1 175 400 15 MHz -85 dBm Active/);
+		assert.match(page.text, /Secondary 1 B3 115 1650 20 MHz -91 dBm Active/);
+		assert.equal(page.text.match(/Secondary \d/g).length, count - 1);
+		assert.equal(page.button, undefined);
+	}
+});
+
+test('inactive and deconfigured carriers stay visible without inflating the active total', async () => {
+	const { text } = await render({
+		...aggregated, ca_count: '2', ca_bandwidth: '35',
+		carriers: [...carriers.slice(0, 2), { ...carriers[2], state: 'inactive' }, { ...carriers[3], state: 'deconfigured' }]
+	});
+	assert.match(text, /2CA active.*Total active bandwidth 35 MHz/);
+	assert.match(text, /Secondary 2 B8 175 3600 10 MHz -95 dBm Inactive/);
+	assert.match(text, /Secondary 3 B20 0 6300 5 MHz - Deconfigured/);
+});
+
+test('missing bandwidth never displays a partial total and bare OK shows no active CA', async () => {
+	const unknown = await render({ ...aggregated, ca_bandwidth: '', carriers: [...carriers.slice(0, 2), { ...carriers[2], bandwidth: '' }] });
+	assert.match(unknown.text, /3CA active.*Total active bandwidth -/);
+	assert.match(unknown.text, /Secondary 2 B8 175 3600 - -95 dBm/);
+	for (const rows of [[], [carriers[0]]]) {
+		const { text } = await render({ serving: 'lte', ca_state: 'inactive', ca_count: String(rows.length), carriers: rows });
+		assert.match(text, /Carrier aggregation.*No active CA/);
+		assert.doesNotMatch(text, /\dCA active|Secondary 1/);
+	}
+});
+
+test('aggregation hides obsolete readings when the modem or sample is unavailable', async () => {
+	for (const [status, reason] of [
+		[{ running: false }, 'Service stopped'], [{ state: 'switching' }, 'Switching'],
+		[{ serving: 'none' }, 'No service'], [{ serving: 'other' }, '5G standalone'],
+		[{ ca_state: 'waiting' }, 'Waiting'], [{ ca_state: 'unavailable' }, 'Unavailable'],
+		[{ ca_state: undefined }, 'Unavailable']
+	]) {
+		const { text } = await render({ ...aggregated, ...status });
+		assert.match(text, new RegExp('Carrier aggregation.*' + reason));
+		assert.doesNotMatch(text, /3CA active|45 MHz|Primary B1|Secondary 1/);
+	}
+});
+
+test('the General tab defaults to Auto and offers 2CA, 3CA and 4CA as preferences', async () => {
+	const { options } = await render();
+	const target = options.ca_target;
+	assert.equal(target.tab, 'general');
+	assert.equal(target.type, ListValue);
+	assert.equal(target.default, '0');
+	assert.equal(target.rmempty, false);
+	assert.deepEqual(target.choices, [['0', 'Auto'], ['2', '2CA'], ['3', '3CA'], ['4', '4CA']]);
+	assert.match(target.description, /primary cells.*minimum.*since router boot.*AT port, PCI and EARFCN.*list order breaks ties.*network.*permanent/i);
+});
+
+test('the applied minimum is compared with live carrier count including bare OK', async () => {
+	const selected = { ...aggregated, enabled: '1', ca_target: '3' };
+	assert.match((await render(selected)).text, /3CA active Minimum 3CA · Reached/);
+	assert.match((await render({ ...selected, ca_count: '4', carriers, ca_bandwidth: '50' })).text, /4CA active Minimum 3CA · Reached/);
+	assert.match((await render({ ...selected, ca_target: '4' })).text, /3CA active Minimum 4CA · Below target/);
+	assert.match((await render({ ...selected, ca_state: 'inactive', ca_count: '', carriers: [] })).text, /No active CA Minimum 3CA · Below target/);
+	for (const status of [{ state: 'switching' }, { running: false }, { ca_state: 'waiting' }, { ca_state: 'unavailable' }, { serving: 'none' }]) {
+		const { text } = await render({ ...selected, ...status });
+		assert.match(text, /Minimum 3CA · Unknown/);
+		assert.doesNotMatch(text, /3CA active|Below target|Reached/);
+	}
+});
+
+test('past CA observations are separate from live status and hidden in Auto or with locking off', async () => {
+	const cells = [
+		{ pci: '175', earfcn: '400', state: 'active', ca_met: '0' },
+		{ pci: '115', earfcn: '1650', state: 'available', ca_met: '1' }
+	];
+	const selected = { ...aggregated, enabled: '1', cells, ca_target: '4' };
+	assert.match((await render(selected)).text, /Below target.*4CA or more 1 175 400 Active - 2 115 1650 Available Seen since boot/);
+	const off = await render({ ...selected, enabled: '0' });
+	assert.match(off.text, /3CA active Minimum 4CA · Locking off/);
+	assert.doesNotMatch(off.text, /Seen since boot|Below target/);
+	for (const ca_target of ['0', undefined, '5'])
+		assert.doesNotMatch((await render({ ...selected, ca_target })).text, /Seen since boot|Minimum \dCA/);
+});
+
+test('CA preference is explained in switch history', async () => {
+	const history = [{ result: 'ok', reason: 'ca_preferred', from: 'open', to: '1/500', secs: '3', time: '10' }];
+	assert.match((await render({ history })).text, /Preferred cell for CA/);
 });
 
 test('history distinguishes a failed lock from data checks after a switch', async () => {

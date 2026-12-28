@@ -13,7 +13,7 @@ define Package/auto-pci-cell
   SECTION:=luci
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
-  TITLE:=Keeps a Quectel modem on the best 4G cell from a priority list
+  TITLE:=Auto Pci Cell with CA
   DEPENDS:=+luci-base +rpcd +jshn
   PKGARCH:=all
 endef

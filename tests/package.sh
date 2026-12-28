@@ -2,9 +2,10 @@
 # Build an IPK with a local SDK fixture and exercise both removal hooks offline.
 set -eu
 cd "$(dirname "$0")/.."
-root=$(pwd -P)
-box=$(mktemp -d "$root/tests/package.XXXXXX")
-trap 'case "$box" in "$root"/tests/package.??????) rm -rf "$box" ;; esac' EXIT
+# The fixture substitutes these paths into build.sh. Keep them free of
+# spaces even when the checkout path contains spaces.
+box=$(mktemp -d /tmp/auto-pci-package.XXXXXX)
+trap 'case "$box" in /tmp/auto-pci-package.??????) rm -rf "$box" ;; esac' EXIT
 src=$box/src
 sdk=$box/cache/openwrt-sdk-test
 dist=$src/dist
@@ -56,6 +57,10 @@ build || { cat "$box/log" >&2; exit 1; }
 [ -s "$dist/other.apk" ] && [ -s "$dist/other.ipk" ] || fail 'removed unrelated dist files'
 
 tar -xzf "$dist/auto-pci-cell_0.5.0-1_all.ipk" -C "$box"
+tar -xzf "$box/data.tar.gz" -C "$box"
+cmp files/auto-pci-cell "$box/usr/sbin/auto-pci-cell"
+cmp files/auto-pci-cell.rpcd "$box/usr/libexec/rpcd/auto-pci-cell"
+cmp files/auto-pci-cell.js "$box/www/luci-static/resources/view/auto-pci-cell.js"
 tar -xzf "$box/control.tar.gz" -C "$box" ./prerm
 sed -n '/^define Package\/auto-pci-cell\/prerm$/,/^endef$/ {
 	/^define /d
