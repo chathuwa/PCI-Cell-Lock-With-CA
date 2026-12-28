@@ -11,12 +11,16 @@ sdk=$box/cache/openwrt-sdk-test
 dist=$src/dist
 mkdir -p "$dist" "$box/tools" "$box/cache" "$box/launch/package/auto-pci-cell"
 cp -R Makefile files "$src/"
+version=$(sed -n 's/^PKG_VERSION:=//p' Makefile)
+release=$(sed -n 's/^PKG_RELEASE:=//p' Makefile)
+export apk_name="auto-pci-cell-$version-r$release.apk"
+ipk_name="auto-pci-cell_$version-${release}_all.ipk"
 sed "s|/src/|$src/|g; s|/cache/|$box/cache/|g" build.sh > "$src/build.sh"
 cat > "$box/tools/make" <<'EOF'
 #!/bin/sh
 if [ "$1" = defconfig ]; then touch .config; fi
 if [ "$1" = package/auto-pci-cell/compile ] && [ "$produce" = 1 ]; then
-	echo fresh > bin/packages/auto-pci-cell-0.5.0-r1.apk
+	echo fresh > "bin/packages/$apk_name"
 fi
 EOF
 chmod +x "$box/tools/make"
@@ -43,7 +47,7 @@ if build; then fail 'build accepted an incomplete SDK directory'; fi
 touch "$sdk/Makefile"
 printf '#!/bin/sh\nexit 0\n' > "$sdk/scripts/feeds"
 chmod +x "$sdk/scripts/feeds"
-echo stale > "$sdk/bin/packages/auto-pci-cell-0.5.0-r1.apk"
+echo stale > "$sdk/bin/packages/$apk_name"
 echo old > "$sdk/bin/packages/auto-pci-cell-0.4.1-r1.apk"
 echo keep > "$dist/other.apk"
 echo keep > "$dist/other.ipk"
@@ -52,11 +56,11 @@ if build; then fail 'build succeeded with only stale APKs'; fi
 mkdir "$box/cache/openwrt-sdk-incomplete"
 produce=1
 build || { cat "$box/log" >&2; exit 1; }
-[ "$(cat "$dist/auto-pci-cell-0.5.0-r1.apk")" = fresh ] || fail 'missing fresh APK'
+[ "$(cat "$dist/$apk_name")" = fresh ] || fail 'missing fresh APK'
 [ ! -e "$dist/auto-pci-cell-0.4.1-r1.apk" ] || fail 'published a cached older APK'
 [ -s "$dist/other.apk" ] && [ -s "$dist/other.ipk" ] || fail 'removed unrelated dist files'
 
-tar -xzf "$dist/auto-pci-cell_0.5.0-1_all.ipk" -C "$box"
+tar -xzf "$dist/$ipk_name" -C "$box"
 tar -xzf "$box/data.tar.gz" -C "$box"
 cmp files/auto-pci-cell "$box/usr/sbin/auto-pci-cell"
 cmp files/auto-pci-cell.rpcd "$box/usr/libexec/rpcd/auto-pci-cell"

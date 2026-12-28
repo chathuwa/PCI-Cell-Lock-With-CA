@@ -11,7 +11,7 @@ var callPorts = rpc.declare({ object: 'auto-pci-cell', method: 'ports', expect: 
 var callTest = rpc.declare({ object: 'auto-pci-cell', method: 'test_port', params: [ 'port' ], expect: {} });
 var callClear = rpc.declare({ object: 'auto-pci-cell', method: 'clear_history', expect: {} });
 
-var REPO = 'https://github.com/Perz3us/PCI-Cell-Lock';
+var REPO = 'https://github.com/chathuwa/PCI-Cell-Lock-With-CA';
 
 var CSS = '\
 .apc { --apc-ok:#16a34a; --apc-warn:#d97706; --apc-bad:#dc2626; --apc-info:#2563eb; --apc-line:rgba(127,127,127,.28); --apc-soft:rgba(127,127,127,.08); margin-bottom:1.5em; }\

@@ -20,7 +20,7 @@ It starts at boot and runs without the LuCI page open. It only sends 4G lock com
 
 ## Carrier aggregation
 
-Use a [build from source](#build) for this feature. The prebuilt 0.5.0 APK in `dist` predates the monitor.
+Carrier aggregation monitoring and manual targets are available from [v0.6.0](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/tag/v0.6.0).
 
 Open **Services → Auto Pci Cell with CA** and look under **Carrier aggregation (LTE)**. The table shows each carrier's role, band, PCI, EARFCN, bandwidth, RSRP and status. A 15 MHz primary and two active secondary carriers of 20 and 10 MHz appear as **3CA active** with **45 MHz** of total active bandwidth.
 
@@ -40,13 +40,14 @@ The daemon reads [`AT+QCAINFO`](https://www.quectel.com/content/uploads/2024/05/
 
 Fresh installations start turned off with an empty list. Copy the package to `/tmp` on the router, install it, then log out of LuCI and back in. In **Services → Auto Pci Cell with CA**, add your cells, order them by preference, turn the service on and choose **Save & Apply**. On upgrades, check any existing rows before enabling the service. Older configurations may include sample cells.
 
-On NoobWRT or OpenWrt with ModemManager, install the APK.
+On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-0.6.0-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.6.0/auto-pci-cell-0.6.0-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.6.0/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
 
-    apk add --allow-untrusted /tmp/auto-pci-cell-0.5.0-r1.apk
+    cd /tmp
+    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-0.6.0-r1.apk
 
-On MyWRT, install the IPK.
+On MyWRT, [build the IPK](#build) and install it with opkg.
 
-    opkg install /tmp/auto-pci-cell_0.5.0-1_all.ipk
+    opkg install /tmp/auto-pci-cell_0.6.0-1_all.ipk
 
 MyWRT has its own PCI Lock. While it is on, this app pauses lock changes and reconnects. To give this app control, turn off the firmware lock.
 
@@ -80,5 +81,7 @@ Use the OpenWrt 25.12 SDK in the owrt-sdk-cache Docker volume.
 The build places the current APK and IPK in `dist` and leaves unrelated packages there intact.
 
 ## License
+
+Based on [PCI Cell Lock](https://github.com/Perz3us/PCI-Cell-Lock).
 
 GPL 2.0

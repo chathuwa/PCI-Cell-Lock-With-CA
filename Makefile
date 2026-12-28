@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=auto-pci-cell
-PKG_VERSION:=0.5.0
+PKG_VERSION:=0.6.0
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=perz3us
@@ -14,6 +14,7 @@ define Package/auto-pci-cell
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=Auto Pci Cell with CA
+  URL:=https://github.com/chathuwa/PCI-Cell-Lock-With-CA
   DEPENDS:=+luci-base +rpcd +jshn
   PKGARCH:=all
 endef
