@@ -559,7 +559,7 @@ OK'
 OK'
 	startup_target; read_serving; tick_on; write_monitored_status
 	expect "$(grep '^ca_target=' "$STATUS")" ca_target=3
-	expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=55,525,active,1'
+	expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=55,525,active,1,3,'
 	for ca_reply in OK ERROR; do
 		clock=$((clock + 130))
 		read_serving; tick_on; write_monitored_status
@@ -649,16 +649,43 @@ search_from_first() {
 	search_setup
 	search_tick 0
 	expect "$(grep '^ca_bandwidth=' "$STATUS")/$writes" 'ca_bandwidth=45/0'
+	expect "$(grep '^cell_1=' "$STATUS")" 'cell_1=252,525,active,0,3,'
+	expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=240,1725,available,0,0,'
 	search_tick 30
 	expect "$TARGET/$lock/$writes" '2/1,1725,240/1'
 	expect "$(grep '^ca_count=' "$STATUS")" ca_count=4
 	expect "$(grep '^ca_search=' "$STATUS")" ca_search=met
+	expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=240,1725,active,1,4,ok'
 	expect "$(cut -d'|' -f4,6 "$HISTORY")" 'ca_probe|ok'
 	expect "$(cat "$ORIG")" '1,525,252'
 	second_reply=OK
 	search_tick 600
 	expect "$TARGET/$writes" 2/1
 	expect "$(grep '^ca_state=' "$STATUS")" ca_state=inactive
+	expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=240,1725,active,1,4,ok'
+}
+
+cell_observations() {
+	search_setup
+	# A working 2CA trial misses 4CA. A failed lock produces no CA evidence.
+	second_reply='+QCAINFO:PCC,1725,100,LTEBAND3,1,240,-85
++QCAINFO:SCC,525,75,LTEBAND1,2,252,-89
+OK'
+	third=missing
+	data_up() {
+		if [ "$lock" = "$second" ]; then
+			expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=240,1725,available,0,0,testing'
+		fi
+		return 0
+	}
+	search_tick 0; search_tick 30
+	expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=240,1725,available,0,2,ca_miss'
+	search_tick 300
+	expect "$(grep '^cell_3=' "$STATUS")" 'cell_3=252,400,unavailable,0,0,failed'
+	expect "$lock/$TARGET" '1,525,252/1'
+	PORT=different
+	write_status
+	expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=240,1725,available,0,0,'
 }
 
 search_once() {
@@ -679,8 +706,12 @@ search_once() {
 252/400|ca_probe|ca_unknown'
 	expect "$(grep '^ca_search=' "$STATUS")" ca_search=complete
 	expect "$(grep '^ca_tried=' "$STATUS")" ca_tried=2
+	expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=240,1725,available,0,1,ca_miss'
+	expect "$(grep '^cell_3=' "$STATUS")" 'cell_3=252,400,available,0,0,ca_unknown'
 	: > "$RUN/restart_search"
-	search_tick 0; search_tick 30
+	search_tick 0
+	expect "$(grep '^cell_3=' "$STATUS")" 'cell_3=252,400,available,0,0,'
+	search_tick 30
 	expect "$writes" 6
 	[ ! -f "$RUN/restart_search" ]
 }
@@ -710,6 +741,7 @@ search_data_failure() {
 	search_tick 0; search_tick 30
 	expect "$TARGET/$writes/$lock" '1/2/1,525,252'
 	expect "$(cut -d'|' -f6 "$HISTORY")" ca_data
+	expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=240,1725,available,0,0,ca_data'
 	if ca_met 2; then return 1; fi
 	data_rc=0
 	search_tick 30
@@ -826,7 +858,7 @@ for test in backup_failure fallback retry_rollback existing_backup empty_list em
 	call_states phone_grace switch_history disabled firmware_pause peer_pause peer_handoff peer_removed single_failure schedules \
 	neighbour_expiry canonical_cells ca_active ca_idle ca_errors ca_main_loop ca_watched_only \
 	ca_transient ca_noisy ca_last_confirmed ca_no_stale_search \
-	ca_settings ca_target_preference ca_probe_and_loss ca_ranking search_from_first search_once \
+	ca_settings ca_target_preference ca_probe_and_loss ca_ranking cell_observations search_from_first search_once \
 	search_guards search_data_failure search_minimum search_skip search_active_secondary \
 	search_interrupted search_peer_change search_delayed_rollback; do
 	rm -f "$ORIG" "$APC_PEER_ORIG" "$FXS_STATE" "$HISTORY" "$STATUS" "$WANTED" "$RUN/restart_search" "$RUN/ca_trial" "$dir"/peak-*

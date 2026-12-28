@@ -71,6 +71,7 @@ async function render(status = {}, rows = [], { readonly = false, restart = () =
 		calls, requests, notifications, styles: page.body[0].body,
 		historyId: nodes.find(el => el?.attrs?.id)?.attrs.id,
 		heading: nodes.find(el => el?.tag === 'h2')?.body,
+		footer: contents(page.body[3]).filter(el => typeof el === 'string').join(' '),
 		badgeGroups: nodes.filter(el => el?.attrs?.class === 'apcca-badges')
 			.map(el => el.body.filter(Boolean).map(pill => pill.body)),
 		button: nodes.find(el => el?.tag === 'button'),
@@ -96,6 +97,7 @@ test('the CA menu, settings, view, RPC calls and permissions are independent of 
 	assert.deepEqual(Object.keys(acl), [grant]);
 	const page = await render();
 	assert.equal(page.heading, entry.title);
+	assert.match(page.footer, /LuCI v\d+\.\d+\.\d+\b/);
 	assert.deepEqual(page.calls, { status: pkgName, ports: pkgName, test_port: pkgName, clear_history: pkgName, restart_search: pkgName });
 	for (const [access, methods] of [['read', ['status', 'ports', 'test_port']], ['write', ['clear_history', 'restart_search']]]) {
 		const rule = acl[grant][access];
@@ -276,8 +278,8 @@ test('aggregation hides obsolete readings when the modem or sample is unavailabl
 	for (const [status, reason] of [
 		[{ running: false }, 'Service stopped'], [{ state: 'switching' }, 'Switching'],
 		[{ serving: 'none' }, 'No service'], [{ serving: 'other' }, '5G standalone'],
-		[{ ca_state: 'waiting' }, 'Waiting'], [{ ca_state: 'unavailable' }, 'Unavailable'],
-		[{ ca_state: undefined }, 'Unavailable']
+		[{ ca_state: 'waiting' }, 'Waiting'], [{ ca_state: 'unavailable' }, 'Retrying'],
+		[{ ca_state: undefined }, 'Waiting for a CA reading']
 	]) {
 		const { text } = await render({ ...aggregated, ...status });
 		assert.match(text, new RegExp('Carrier aggregation.*' + reason));
@@ -304,25 +306,67 @@ test('the applied minimum is compared with live carrier count including bare OK'
 	assert.match((await render({ ...selected, ca_count: '4', carriers, ca_bandwidth: '50' })).text, /4CA active Minimum 3CA · Reached/);
 	assert.match((await render({ ...selected, ca_target: '4' })).text, /3CA active Minimum 4CA · Below target/);
 	assert.match((await render({ ...selected, ca_state: 'inactive', ca_count: '', carriers: [] })).text, /No active CA Minimum 3CA · Below target/);
-	for (const status of [{ state: 'switching' }, { running: false }, { ca_state: 'waiting' }, { ca_state: 'unavailable' }, { serving: 'none' }]) {
-		const { text } = await render({ ...selected, ...status });
-		assert.match(text, /Minimum 3CA · Unknown/);
-		assert.doesNotMatch(text, /3CA active|Below target|Reached/);
+	for (const status of [
+		{ state: 'switching' }, { running: false }, { ca_state: 'waiting' }, { ca_state: 'unavailable' },
+		{ serving: 'none' }, { serving: 'other' }, { ca_state: undefined }, { ca_state: 'legacy' },
+		{ enabled: '0', ca_state: 'waiting' }
+	]) {
+		const page = await render({ ...selected, ...status });
+		assert.equal(page.badgeGroups[1][1], 'Minimum 3CA');
+		assert.doesNotMatch(page.text, /Unavailable|Unknown|3CA active|Below target|Reached/);
 	}
 });
 
-test('past CA observations are separate from live status and hidden in Auto or with locking off', async () => {
+test('legacy cell flags distinguish a confirmed minimum from missing records without guessing a count', async () => {
 	const cells = [
 		{ pci: '175', earfcn: '400', state: 'active', ca_met: '0' },
 		{ pci: '115', earfcn: '1650', state: 'available', ca_met: '1' }
 	];
 	const selected = { ...aggregated, enabled: '1', cells, ca_target: '4' };
-	assert.match((await render(selected)).text, /Below target.*4CA or more 1 175 400 Active - 2 115 1650 Available Seen since boot/);
+	assert.match((await render(selected)).text, /Below target.*4CA or more 1 175 400 Active Awaiting reading 2 115 1650 Available Target seen/);
 	const off = await render({ ...selected, enabled: '0' });
 	assert.match(off.text, /3CA active Minimum 4CA · Locking off/);
-	assert.doesNotMatch(off.text, /Seen since boot|Below target/);
-	for (const ca_target of ['0', undefined, '5'])
-		assert.doesNotMatch((await render({ ...selected, ca_target })).text, /Seen since boot|Minimum \dCA/);
+	for (const status of [{ enabled: '0' }, { running: false }, { state: 'peer_lock' }, { ca_target: '0' }, { ca_target: undefined }, { ca_target: '5' }])
+		assert.doesNotMatch((await render({ ...selected, ...status })).text, /4CA or more|Available means|No record|Target seen/);
+});
+
+test('the active primary awaits a reading while unchecked neighbours and old records stay distinct', async () => {
+	const cells = [
+		{ pci: '175', earfcn: '400', state: 'active', ca_best: '0', ca_result: '' },
+		{ pci: '115', earfcn: '1650', state: 'available', ca_best: '0', ca_result: '' },
+		{ pci: '33', earfcn: '1500', state: 'available' }
+	];
+	const page = await render({ ...aggregated, ca_state: 'unavailable', enabled: '1', ca_target: '4', cells });
+	assert.match(page.text, /Active Awaiting reading.*Available Not checked yet.*Available No record/);
+});
+
+test('the minimum column reports the best observed count for each primary separately from current CA', async () => {
+	const cells = ['0', '1', '3', '4', '5'].map((ca_best, i) => ({
+		pci: String(i), earfcn: '500', ca_best, ca_result: '', state: 'available'
+	}));
+	const { text } = await render({ ...aggregated, enabled: '1', cells, ca_target: '4' });
+	assert.match(text, /3CA active Minimum 4CA · Below target/);
+	assert.match(text, /Available means.*signal.*4CA.*primary.*since boot/i);
+	assert.match(text, /4CA or more.*0 500 Available Not checked yet.*1 500 Available Single carrier only.*2 500 Available Best 3CA.*3 500 Available 4CA seen.*4 500 Available 5CA seen/);
+	assert.doesNotMatch(text, /Available -|4CA active|5CA active/);
+});
+
+test('the minimum column explains the latest cell trial even without a verified carrier count', async () => {
+	for (const [ca_result, expected] of [
+		['testing', /Checking/], ['failed', /Could not lock/], ['ca_unknown', /CA reading unavailable/],
+		['ca_data', /Data failed or unverified/], ['ca_miss', /Target not reached/], ['ok', /Target seen/]
+	]) {
+		const cells = [{ pci: '115', earfcn: '1650', state: 'available', ca_best: '0', ca_result }];
+		const page = await render({ ...aggregated, enabled: '1', ca_target: '4', cells });
+		assert.match(page.text, expected);
+		assert.doesNotMatch(page.text, /Available -|Not checked yet|4CA active/);
+	}
+	const cells = [
+		{ pci: '115', earfcn: '1650', state: 'available', ca_best: '4', ca_result: 'ca_unknown' },
+		{ pci: '175', earfcn: '3600', state: 'available', ca_best: '2', ca_result: 'testing' }
+	];
+	const page = await render({ ...aggregated, enabled: '1', ca_target: '4', cells });
+	assert.match(page.text, /4CA seen.*Last try.*CA reading unavailable.*Best 2CA.*Checking/);
 });
 
 test('CA preference is explained in switch history', async () => {
@@ -370,10 +414,11 @@ test('CA retry details require usable data and disappear on fresh readings or a 
 	}
 	for (const status of [{ running: false }, { state: 'switching' }, { serving: 'other' }, { serving: 'none' }, { ca_state: 'active' }])
 		assert.doesNotMatch((await render({ ...retrying, ...status })).text, /Retrying|Last confirmed|No response/i);
-	for (const ca_error of [undefined, 'legacy']) {
-		const { text } = await render({ ...searching, ca_state: 'unavailable', ca_error });
-		assert.match(text, /Unavailable/);
-		assert.doesNotMatch(text, /legacy|Last confirmed|Retrying/);
+	for (const ca_error of [undefined, 'legacy', 'constructor']) {
+		const { text, badgeGroups } = await render({ ...searching, ca_state: 'unavailable', ca_search: 'unavailable', ca_error });
+		assert.deepEqual(badgeGroups[1], ['Retrying', 'Minimum 4CA']);
+		assert.match(text, /no usable CA reading/i);
+		assert.doesNotMatch(text, /legacy|Last confirmed|Unavailable|Unknown|Waiting for a valid CA|Search again/);
 	}
 });
 

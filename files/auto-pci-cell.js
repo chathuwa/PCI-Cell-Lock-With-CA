@@ -7,6 +7,7 @@
 'require uci';
 
 var PKG = 'auto-pci-cell-ca';
+var VERSION = '0.8.2';
 var callStatus = rpc.declare({ object: PKG, method: 'status', expect: {} });
 var callPorts = rpc.declare({ object: PKG, method: 'ports', expect: { ports: [] } });
 var callTest = rpc.declare({ object: PKG, method: 'test_port', params: [ 'port' ], expect: {} });
@@ -48,6 +49,15 @@ var CSS = '\
 .apcca-empty { padding:.9em 1em; opacity:.7; }\
 .apcca-warn { border:1px solid var(--apcca-warn); border-radius:10px; padding:.7em 1em; margin:0 0 1em; }\
 .apcca-note { font-size:.9em; opacity:.8; margin:0 0 1em; }\
+.apcca-trial { display:block; margin-top:.25em; font-weight:400; opacity:.85; white-space:normal; }\
+@container apcca (max-width:36em) {\
+.apcca-cells table, .apcca-cells tbody { display:block; width:100%; }\
+.apcca-cells tr { display:grid; grid-template-columns:24% 14% 25% 37%; font-size:min(1em,5cqi); }\
+.apcca-cells th, .apcca-cells td { padding:.5em .3em; }\
+.apcca-cells th:last-child { display:none; }\
+.apcca-cells td:last-child { grid-column:1/-1; border-top:0; padding-top:0; white-space:normal; }\
+.apcca-cells td:last-child::before { content:attr(data-label); font-size:.85em; opacity:.8; margin-right:.65em; }\
+}\
 ';
 
 var PHONE_CSS = '@keyframes apcca-amber-pulse{0%,100%{opacity:1;transform:scale(1);box-shadow:0 0 0 0 rgba(234,179,8,0.55)}50%{opacity:0.35;transform:scale(0.86);box-shadow:0 0 0 4px rgba(234,179,8,0)}}@keyframes apcca-rj11-rock{0%,100%{transform:rotate(0deg)}15%{transform:rotate(-3.4deg)}30%{transform:rotate(3.4deg)}45%{transform:rotate(-2.8deg)}60%{transform:rotate(2.8deg)}75%{transform:rotate(-1.5deg)}}@keyframes apcca-rj11-wave-in{0%,100%{opacity:0.18}35%,65%{opacity:1}}@keyframes apcca-rj11-wave-out{0%,20%,100%{opacity:0.1}55%,80%{opacity:0.95}}@keyframes apcca-rj11-key-blink{0%,100%{fill:#8e96a0;r:3.3px}50%{fill:#eab308;r:4.1px}}.apcca-rj11-widget{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;min-width:118px;user-select:none}.apcca-rj11-svg{width:90px;height:62px;overflow:visible;display:block}.apcca-rj11-phone{transform-origin:90px 85px}.apcca-rj11-base{fill:#393e46;stroke:#8e96a0;stroke-width:2.6;stroke-linejoin:round}.apcca-rj11-plunger{fill:#8e96a0;transition:transform 0.22s ease}.apcca-rj11-key{fill:#8e96a0;transition:fill 0.15s ease}.apcca-rj11-cord{fill:none;stroke:#8e96a0;stroke-width:2.6;stroke-dasharray:4 4.5;stroke-linecap:round}.apcca-rj11-handset{transform-origin:90px 34px;transition:transform 0.24s cubic-bezier(0.34,1.56,0.64,1)}.apcca-rj11-handset-path{fill:#57606a;stroke:#9ca3af;stroke-width:2.6;stroke-linejoin:round;transition:fill 0.2s ease,stroke 0.2s ease}.apcca-rj11-wave{fill:none;stroke:#c58e11;stroke-width:3;stroke-linecap:round;opacity:0;transition:opacity 0.18s ease}.apcca-rj11-widget.st-dialtone .apcca-rj11-handset,.apcca-rj11-widget.st-dialing .apcca-rj11-handset,.apcca-rj11-widget.st-calling .apcca-rj11-handset,.apcca-rj11-widget.st-connected .apcca-rj11-handset{transform:translate(-3px,-11px) rotate(-11deg)}.apcca-rj11-widget.st-dialtone .apcca-rj11-handset-path,.apcca-rj11-widget.st-dialing .apcca-rj11-handset-path,.apcca-rj11-widget.st-calling .apcca-rj11-handset-path,.apcca-rj11-widget.st-connected .apcca-rj11-handset-path{fill:#c58e11;stroke:#cbd5e1}.apcca-rj11-widget.st-dialtone .apcca-rj11-plunger,.apcca-rj11-widget.st-dialing .apcca-rj11-plunger,.apcca-rj11-widget.st-calling .apcca-rj11-plunger,.apcca-rj11-widget.st-connected .apcca-rj11-plunger{transform:translateY(-2.5px)}.apcca-rj11-widget.st-dialing .apcca-rj11-key.k1{animation:apcca-rj11-key-blink 1.2s infinite 0.0s}.apcca-rj11-widget.st-dialing .apcca-rj11-key.k5{animation:apcca-rj11-key-blink 1.2s infinite 0.25s}.apcca-rj11-widget.st-dialing .apcca-rj11-key.k9{animation:apcca-rj11-key-blink 1.2s infinite 0.5s}.apcca-rj11-widget.st-dialing .apcca-rj11-key.k3{animation:apcca-rj11-key-blink 1.2s infinite 0.75s}.apcca-rj11-widget.st-dialing .apcca-rj11-key.k7{animation:apcca-rj11-key-blink 1.2s infinite 1.0s}.apcca-rj11-widget.st-ringing .apcca-rj11-phone{animation:apcca-rj11-rock 0.55s infinite ease-in-out}.apcca-rj11-widget.st-ringing .apcca-rj11-wave.w-inner{animation:apcca-rj11-wave-in 0.9s infinite ease-in-out}.apcca-rj11-widget.st-ringing .apcca-rj11-wave.w-outer{animation:apcca-rj11-wave-out 0.9s infinite ease-in-out}.apcca-rj11-pill{margin-top:4px;display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;background:rgba(127,127,127,0.12);border:1px solid rgba(127,127,127,0.24);font-size:0.74em;font-weight:600;line-height:1.32;white-space:nowrap}.apcca-rj11-dot{width:6.5px;height:6.5px;border-radius:50%;background:#22c55e;flex-shrink:0}.apcca-rj11-widget.st-off .apcca-rj11-dot{background:#6b7280}.apcca-rj11-widget.st-dialtone .apcca-rj11-dot,.apcca-rj11-widget.st-dialing .apcca-rj11-dot,.apcca-rj11-widget.st-calling .apcca-rj11-dot,.apcca-rj11-widget.st-ringing .apcca-rj11-dot,.apcca-rj11-widget.st-connected .apcca-rj11-dot{background:#eab308;animation:apcca-amber-pulse 1.15s infinite ease-in-out}.apcca-rj11-peer{margin-top:2px;font-size:0.73em;font-weight:600;font-variant-numeric:tabular-nums;font-family:monospace;opacity:0.86;line-height:1.2;max-width:124px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
@@ -263,18 +273,16 @@ function caTarget(s) {
 	return /^[234]$/.test(s.ca_target) ? +s.ca_target : 0;
 }
 
-function renderCATarget(s, count, retrying) {
+function renderCATarget(s, count) {
 	var target = caTarget(s);
 	if (!target)
 		return '';
 	var label = _('Minimum') + ' ' + target + 'CA';
-	if (retrying && s.enabled == '1')
+	if (count == null)
 		return pill(label);
 	label += ' · ';
 	if (s.enabled != '1')
 		return pill(label + _('Locking off'));
-	if (count == null)
-		return pill(label + _('Unknown'));
 	return count >= target ? pill(label + _('Reached'), 'info') : pill(label + _('Below target'), 'warn');
 }
 
@@ -306,7 +314,7 @@ function restartSearch(ev) {
 
 function renderCASearch(s, map, count) {
 	var target = caTarget(s), state = s.ca_search, message = CA_SEARCH[state];
-	if (!target || !s.running || s.enabled != '1' || !message ||
+	if (!target || !s.running || s.enabled != '1' || !message || (count == null && state == 'unavailable') ||
 	    (s.state != 'locked' && state != 'testing' && state != 'restoring'))
 		return '';
 
@@ -343,10 +351,9 @@ function renderCA(s, map) {
 		label = _('No service');
 	else if (s.serving == 'other')
 		label = _('5G standalone');
-	else if (s.ca_state == 'waiting')
-		label = _('Waiting for modem');
-	else if (s.serving == 'lte' && s.ca_state == 'unavailable' && CA_ERRORS[s.ca_error]) {
-		error = CA_ERRORS[s.ca_error];
+	else if (s.serving == 'lte' && s.ca_state == 'unavailable') {
+		error = typeof CA_ERRORS[s.ca_error] == 'string' ? CA_ERRORS[s.ca_error] :
+			_('The modem returned no usable CA reading. The app will check again automatically.');
 		label = _('Retrying');
 		kind = 'warn';
 	}
@@ -357,7 +364,7 @@ function renderCA(s, map) {
 		carriers = s.carriers || [];
 	}
 	else
-		label = _('Unavailable');
+		label = s.serving == 'lte' ? _('Waiting for a CA reading') : _('Waiting for LTE service');
 
 	var rows = carriers.map(function(c) {
 		var primary = c.role == 'PCC';
@@ -379,7 +386,7 @@ function renderCA(s, map) {
 			E('span', {}, _('Carrier aggregation (LTE)')),
 			E('div', { 'class': 'apcca-badges' }, [
 				pill(label, kind),
-				renderCATarget(s, count, error)
+				renderCATarget(s, count)
 			]),
 			rows.length ? E('span', { 'class': 'apcca-ca-total' }, _('Total active bandwidth') + ' ' + (s.ca_bandwidth ? s.ca_bandwidth + ' MHz' : '-')) : ''
 		]),
@@ -388,8 +395,36 @@ function renderCA(s, map) {
 	]);
 }
 
+function renderCellCA(c, target) {
+	var best = /^[0-9]+$/.test(c.ca_best) ? +c.ca_best : null;
+	var trial = c.ca_result == 'testing' ? [ _('Checking'), 'info' ] : CA_RESULTS[c.ca_result];
+	var seen;
+
+	if (best >= target)
+		seen = pill(best + 'CA ' + _('seen'), 'info');
+	else if (best > 1)
+		seen = _('Best') + ' ' + best + 'CA';
+	else if (best == 1)
+		seen = _('Single carrier only');
+	else if (c.ca_met == '1' || c.ca_result == 'ok')
+		seen = pill(_('Target seen'), 'info');
+
+	if (!seen) {
+		if (trial)
+			return pill(trial[0], trial[1]);
+		if (c.state == 'active')
+			return _('Awaiting reading');
+		return best == null ? _('No record') : _('Not checked yet');
+	}
+	if (!trial || c.ca_result == 'ok')
+		return seen;
+
+	var detail = c.ca_result == 'testing' ? trial[0] : _('Last try') + ' · ' + trial[0];
+	return [ seen, E('small', { 'class': 'apcca-trial' }, detail) ];
+}
+
 function renderCells(s) {
-	var target = s.running && s.enabled == '1' && caTarget(s);
+	var target = s.running && s.enabled == '1' && s.state != 'peer_lock' && caTarget(s);
 	var heads = [ _('Priority'), 'PCI', 'EARFCN', _('Status') ];
 	if (target)
 		heads.push(target + 'CA ' + _('or more'));
@@ -400,13 +435,19 @@ function renderCells(s) {
 			E('td', {}, String(i + 1)), E('td', {}, c.pci), E('td', {}, c.earfcn), E('td', {}, pill(st[0], st[1]))
 		];
 		if (target)
-			fields.push(E('td', {}, c.ca_met == '1' ? pill(_('Seen since boot'), 'info') : '-'));
+			fields.push(E('td', { 'data-label': heads[4] }, renderCellCA(c, target)));
 		return E('tr', { 'class': c.state == 'active' ? 'now' : '' }, fields);
 	});
 
 	if (!rows.length)
 		return E('div', { 'class': 'apcca-scroll' }, E('div', { 'class': 'apcca-empty' }, _('No cells yet. Add them below.')));
-	return table(heads, rows);
+	if (!target)
+		return table(heads, rows);
+	return E('div', { 'class': 'apcca-cells' }, [
+		E('div', { 'class': 'apcca-note' }, _('Available means the modem can hear the signal. The app checks for') +
+			' ' + target + 'CA ' + _('while the cell is primary. Counts show the best reading since boot.')),
+		table(heads, rows)
+	]);
 }
 
 function cellKey(pci, ear) {
@@ -776,7 +817,10 @@ return view.extend({
 				});
 			}, 5);
 			return E('div', {}, [ E('style', {}, CSS + PHONE_CSS), box, node,
-				E('div', { 'class': 'apcca-foot' }, E('a', { 'href': REPO, 'target': '_blank', 'rel': 'noopener' }, _('Auto Pci Cell with CA on GitHub'))) ]);
+				E('div', { 'class': 'apcca-foot' }, [
+					E('a', { 'href': REPO, 'target': '_blank', 'rel': 'noopener' }, _('Auto Pci Cell with CA on GitHub')),
+					' · LuCI v' + VERSION
+				]) ]);
 		});
 	}
 });

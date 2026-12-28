@@ -49,7 +49,7 @@ status() {
 	if [ -f "$STATUS" ]; then
 		while IFS='=' read -r k v; do
 			case "$k" in
-			cell_*) status_row cells "$v" pci earfcn state ca_met ;;
+			cell_*) status_row cells "$v" pci earfcn state ca_met ca_best ca_result ;;
 			carrier_*) status_row carriers "$v" role band pci earfcn bandwidth rsrp state ;;
 			*) json_add_string "$k" "$v" ;;
 			esac

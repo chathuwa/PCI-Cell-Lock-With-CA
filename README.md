@@ -44,30 +44,36 @@ Each eligible alternative is tried **once per pass**. The app starts with cells 
 
 The search stops when the target is reached or the available alternatives are exhausted. A later drop in carrier count does not restart it. When below target, choose **Search again** to request another pass with the same timing safeguards. Restarting the service, applying configuration changes or changing the active timed list starts a new pass. Signal-loss recovery remains available after the search stops.
 
-The daemon reads [`AT+QCAINFO`](https://www.quectel.com/content/uploads/2024/05/Quectel_RG50xQRM5xxQ_Series_AT_Commands_Manual_V1.2.pdf#page=110) during regular LTE checks while the page is open and for up to a minute afterward. With a manual target and a managed lock, those checks continue while the page is closed. **Seen since boot** records a past result, even if fewer carriers are active now.
+The daemon reads [`AT+QCAINFO`](https://www.quectel.com/content/uploads/2024/05/Quectel_RG50xQRM5xxQ_Series_AT_Commands_Manual_V1.2.pdf#page=110) during regular LTE checks while the page is open and for up to a minute afterward. With a manual target and a managed lock, those checks continue while the page is closed. While waiting for a reading, LuCI keeps the selected minimum visible and pauses the live comparison.
+
+### Reading the Cells table
+
+**Available** means the modem can hear that cell. The CA column reports what the app has observed with that cell as the primary on the same AT port since boot. Seeing a cell as a secondary alone does not establish which CA combinations it can use as a primary.
+
+With a 4CA target, **Best 3CA** means the best confirmed reading so far was three carriers. **4CA seen** records a previous match, even if the live count has since dropped. **Single carrier only** means no active secondary was observed during the checks. Untested alternatives are marked **Not checked yet**. The latest trial result can also explain a failed lock, missing CA reading or unsuccessful data check. Trial counts enter the history only when the data check passes.
 
 [The mobile network controls secondary carrier activation](https://forums.quectel.com/t/how-can-i-force-my-network-to-carrier-aggregation-mode/9800). The app cannot guarantee an exact count or keep CA permanently active. Four listed cells do not guarantee four simultaneous LTE carriers.
 
 ## Install
 
-**Version 0.8.1 upgrades the separate CA app from v0.8.0.** The package is `auto-pci-cell-ca`. It has its own LuCI page, service, settings, history and saved lock. Installation leaves `auto-pci-cell` and its settings in place. Fresh installs start with automatic locking off and an empty list. An upgrade keeps your settings, so a manual target with probing enabled can start a search after installation.
+**Version 0.8.2 upgrades the separate CA app from v0.8.1.** The package is `auto-pci-cell-ca`. It has its own LuCI page, service, settings, history and saved lock. Installation leaves `auto-pci-cell` and its settings in place. Fresh installs start with automatic locking off and an empty list. An upgrade keeps your settings, so a manual target with probing enabled can start a search after installation.
 
-On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-ca-0.8.1-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.1/auto-pci-cell-ca-0.8.1-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.1/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
+On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-ca-0.8.2-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.2/auto-pci-cell-ca-0.8.2-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.2/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
 
     cd /tmp
-    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-ca-0.8.1-r1.apk
+    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-ca-0.8.2-r1.apk
 
 On MyWRT, [build the IPK](#build) and install it with opkg.
 
-    opkg install /tmp/auto-pci-cell-ca_0.8.1-1_all.ipk
+    opkg install /tmp/auto-pci-cell-ca_0.8.2-1_all.ipk
 
-Log out of LuCI and back in. Open **Services → Auto Pci Cell with CA**, add your cells and order them by preference.
+Log out of LuCI and back in. Open **Services → Auto Pci Cell with CA**, refresh the page and check for **LuCI v0.8.2** in the footer. On a fresh install, add your cells and order them by preference.
 
 ### Switching between apps
 
 Keep both apps installed, but enable automatic locking in only one at a time. Turn off the current app in LuCI, choose **Save & Apply** and wait for it to finish releasing the lock before enabling the other app. The CA app pauses modem polling, lock changes and reconnects while the original app is enabled or has a pending release. It resumes automatically when the original app finishes.
 
-**If you installed CA v0.6.0 or v0.6.1**, those builds used the original package name. Installing v0.8.1 leaves that older build in place, so you may see two entries called **Auto Pci Cell with CA**. The older page ends in `/auto-pci-cell` and the new one ends in `/auto-pci-cell-ca`. Settings are separate and are not copied automatically.
+**If you installed CA v0.6.0 or v0.6.1**, those builds used the original package name. Installing v0.8.2 leaves that older build in place, so you may see two entries called **Auto Pci Cell with CA**. The older page ends in `/auto-pci-cell` and the new one ends in `/auto-pci-cell-ca`. Settings are separate and are not copied automatically.
 
 To restore the original app in that case, back up `/etc/config/auto-pci-cell`, disable locking on the older page and wait until `/etc/auto-pci-cell/original` is gone. Then replace the older package with your original Auto Pci Cell build, such as [v0.5.0](dist/auto-pci-cell-0.5.0-r1.apk). Check the cell list before enabling it. If you already have the original app, leave it installed.
 

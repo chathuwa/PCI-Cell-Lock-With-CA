@@ -87,6 +87,8 @@ tar -xzf "$box/data.tar.gz" -C "$box/data"
 tar -xzf "$box/control.tar.gz" -C "$box"
 grep -qx 'Package: auto-pci-cell-ca' "$box/control" || fail 'incorrect IPK package name'
 grep -qx '/etc/config/auto-pci-cell-ca' "$box/conffiles" || fail 'wrong IPK config path'
+grep -Fq "var VERSION = '$version';" "$box/data/www/luci-static/resources/view/auto-pci-cell-ca.js" ||
+	fail 'LuCI footer version differs from package'
 # Both formats must own exactly these files and no paths belonging to the original app.
 cat > "$box/paths" <<'EOF'
 auto-pci-cell /usr/sbin/auto-pci-ca
@@ -134,6 +136,28 @@ grep -qx 'reload auto-pci-cell-ca' "$box/params"
 	[ "$PEER_ORIG" = /etc/auto-pci-cell/original ]
 	[ "$PEER_INIT" = /etc/init.d/auto-pci-cell ]
 	grep -q 'pidof auto-pci-ca ' "$box/rpcd"
+	# Verify the status plugin exports each CA field separately, including
+	# blank values when a previous version wrote the last status snapshot.
+	RUN="$box/sample" STATUS="$box/sample/status" HISTORY="$box/sample/history" ORIG="$box/sample/original"
+	mkdir "$RUN"
+	printf '%s\n' 'cell_1=252,525,active,0,3,' 'cell_2=240,1725,available,0,2,ca_miss' 'cell_3=41,1725,available,0' > "$STATUS"
+	pidof() { return 1; }
+	json_init() { :; }
+	json_add_boolean() { :; }
+	json_add_array() { :; }
+	json_close_array() { :; }
+	json_select() { :; }
+	json_add_object() { :; }
+	json_close_object() { :; }
+	json_dump() { :; }
+	json_add_string() { echo "$1=$2"; }
+	status > "$box/export"
+	[ "$(grep '^ca_best=' "$box/export")" = 'ca_best=3
+ca_best=2
+ca_best=' ] || { echo 'FAIL per-cell CA counts in rpcd'; exit 1; }
+	[ "$(grep '^ca_result=' "$box/export")" = 'ca_result=
+ca_result=ca_miss
+ca_result=' ] || { echo 'FAIL per-cell trial results in rpcd'; exit 1; }
 )
 
 # A manual restart requests a new pass without bypassing protection or writing
