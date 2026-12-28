@@ -1,0 +1,1394 @@
+#!/bin/sh
+
+NAME=auto-pci-cell
+RUN=${APC_RUN:-/var/run/auto-pci-cell}
+DATA=${APC_DATA:-/etc/auto-pci-cell}
+UPTIME=${APC_UPTIME:-/proc/uptime}
+FXS_STATE=${APC_FXS_STATE:-/var/run/fxsd.state}
+RJ11_STATE=${APC_RJ11_STATE:-/var/run/aw1000-rj11d.state}
+ORIG=$DATA/original
+STATUS=$RUN/status
+HISTORY=$RUN/history
+G5_AT=/usr/share/5gmodem/atcmd.sh
+MAX_CELLS=5
+WANTED=$RUN/wanted
+MAX_HOLD=900
+STABLE_SECS=600
+NL='
+'
+
+N=0
+PORT=
+TARGET=0
+RECOVERY=1
+STATE=starting
+DETAIL=
+BAD_SINCE=
+MISMATCH_SINCE=
+LAST_PROBE=-100000
+LAST_NEIGH=0
+LAST_DATA=0
+CALM_SINCE=0
+DATA_SEEN=0
+STALE_SINCE=
+LAST_REDIAL=-100000
+NEIGH_LIST=
+ON_TARGET_SINCE=0
+AT_FAILS=0
+PENDING=0
+PROT_UNTIL=0
+PROTECT=none
+PHONE=none
+SMS_LAST=
+SMS_UNTIL=0
+NEIGH_OK=0
+STARTED=0
+LIST=main
+LIST_NAME=
+LIST_CHANGE=0
+LAST_LOCK=0
+LOCK_OPEN=0
+ROLLBACK=
+DATA_STATE=
+LAST_DATA_TEST=0
+SIM_ACTIVE=0
+PROBE_NEXT=1
+LAST_LIST_CHECK=0
+S_ST=err
+
+now() {
+	read -r NOW _ < "$UPTIME"
+	NOW=${NOW%%.*}
+}
+
+log() {
+	logger -t "$NAME" "$*"
+}
+
+opt_int() {
+	local v
+
+	v=$(uci -q get "$NAME.main.$2")
+	case "$v" in
+	''|*[!0-9]*) v=$3 ;;
+	esac
+	{ [ "$v" -lt "$4" ] || [ "$v" -gt "$5" ]; } && v=$3
+	eval "$1=$v"
+}
+
+add_cell() {
+	local pci=$1 ear=$2 j dup=0
+
+	[ "$N" -lt "$MAX_CELLS" ] || return 0
+	case "$pci" in ''|*[!0-9]*) return 0 ;; esac
+	case "$ear" in ''|*[!0-9]*) return 0 ;; esac
+	while [ "${pci#0}" != "$pci" ] && [ "$pci" != 0 ]; do pci=${pci#0}; done
+	while [ "${ear#0}" != "$ear" ] && [ "$ear" != 0 ]; do ear=${ear#0}; done
+	{ [ "$pci" -gt 503 ] || [ "$ear" -gt 262143 ]; } && return 0
+	j=1
+	while [ "$j" -le "$N" ]; do
+		eval "[ \"\$PCI_$j\" = $pci ] && [ \"\$EAR_$j\" = $ear ] && dup=1"
+		j=$((j + 1))
+	done
+	[ "$dup" = 1 ] && return 0
+	N=$((N + 1))
+	eval "PCI_$N=$pci EAR_$N=$ear FAILS_$N=0 HOLD_$N=0 SEEN_$N=0"
+}
+
+load_main_cells() {
+	local i=0 en
+
+	while uci -q get "$NAME.@cell[$i]" >/dev/null; do
+		en=$(uci -q get "$NAME.@cell[$i].enabled")
+		[ "$en" = 0 ] || add_cell "$(uci -q get "$NAME.@cell[$i].pci")" "$(uci -q get "$NAME.@cell[$i].earfcn")"
+		i=$((i + 1))
+	done
+}
+
+hhmm() {
+	local h m
+
+	case "$1" in
+	[0-2][0-9]:[0-5][0-9]) ;;
+	*) return 1 ;;
+	esac
+	h=${1%%:*}
+	m=${1##*:}
+	R=$(( ${h#0} * 60 + ${m#0} ))
+	[ "$R" -lt 1440 ]
+}
+
+pick_list() {
+	local i=0 from to cur
+
+	hhmm "$(date +%H:%M)" || R=0
+	cur=$R
+	while uci -q get "$NAME.@schedule[$i]" >/dev/null; do
+		if [ "$(uci -q get "$NAME.@schedule[$i].enabled")" != 0 ] &&
+		   hhmm "$(uci -q get "$NAME.@schedule[$i].from")"; then
+			from=$R
+			if hhmm "$(uci -q get "$NAME.@schedule[$i].to")"; then
+				to=$R
+				if { [ "$from" -lt "$to" ] && [ "$cur" -ge "$from" ] && [ "$cur" -lt "$to" ]; } ||
+				   { [ "$from" -gt "$to" ] && { [ "$cur" -ge "$from" ] || [ "$cur" -lt "$to" ]; }; }; then
+					R=$i
+					return 0
+				fi
+			fi
+		fi
+		i=$((i + 1))
+	done
+	R=main
+	[ "$(uci -q get "$NAME.main.main_list")" = 0 ] && R=none
+	return 0
+}
+
+load_cells() {
+	local c IFS=' '
+
+	N=0
+	LIST_NAME=
+	pick_list
+	LIST=$R
+	case "$LIST" in
+	none) ;;
+	main) load_main_cells ;;
+	*)
+		for c in $(uci -q get "$NAME.@schedule[$LIST].cell"); do
+			add_cell "${c%%,*}" "${c##*,}"
+		done
+		LIST_NAME=$(uci -q get "$NAME.@schedule[$LIST].name")
+		;;
+	esac
+	now
+	LAST_LIST_CHECK=$NOW
+}
+
+check_list() {
+	local old=$LIST
+
+	now
+	[ $((NOW - LAST_LIST_CHECK)) -ge 30 ] || return 0
+	LAST_LIST_CHECK=$NOW
+	pick_list
+	[ "$R" = "$old" ] && return 0
+	load_cells
+	log "priority list changed to $LIST"
+	TARGET=0
+	RECOVERY=1
+	LIST_CHANGE=1
+	LAST_PROBE=-100000
+	PENDING=0
+	BAD_SINCE=
+	MISMATCH_SINCE=
+	STARTED=0
+}
+
+other_lock_on() {
+	[ "$(uci -q get pcilock.cfg.enabled)" = 1 ]
+}
+
+load_config() {
+	ENABLED=$(uci -q get "$NAME.main.enabled")
+	[ "$ENABLED" = 1 ] || ENABLED=0
+	PORT_MODE=$(uci -q get "$NAME.main.at_port_mode")
+	MANUAL_PORT=$(uci -q get "$NAME.main.manual_at_port")
+	OFF_ACTION=$(uci -q get "$NAME.main.off_action")
+	PROBE=$(uci -q get "$NAME.main.probe")
+	[ "$PROBE" = 0 ] || PROBE=1
+	PROBE_SCHED=$(uci -q get "$NAME.main.probe_schedule")
+	PROBE_FROM=$(uci -q get "$NAME.main.probe_from")
+	PROBE_TO=$(uci -q get "$NAME.main.probe_to")
+	opt_int INTERVAL interval 5 1 60
+	opt_int LOST_SECS lost_secs 10 3 300
+	opt_int VERIFY verify_timeout 20 5 120
+	opt_int PROBE_WAIT probe_timeout 12 5 120
+	opt_int RETRY retry_delay 60 10 900
+	opt_int NEIGH_EVERY neighbour_interval 30 5 600
+	opt_int PROBE_EVERY probe_interval 300 60 3600
+	opt_int GRACE call_grace 5 0 120
+	opt_int SMS_HOLD sms_hold 20 0 120
+	MIN_RSRP=$(uci -q get "$NAME.main.min_rsrp")
+	case "$MIN_RSRP" in
+	-[0-9]*) ;;
+	*) MIN_RSRP=-125 ;;
+	esac
+	load_cells
+}
+
+at() {
+	local esc
+
+	AT_OUT=
+	[ -n "$PORT" ] || return 1
+	if [ "$PORT" = 5gmodem ]; then
+		AT_OUT=$("$G5_AT" "$(g5_port)" "$1" "${2:-5}" 2>/dev/null) || return 1
+		at_tidy
+		return
+	fi
+	if [ "$PORT" = qmodem ]; then
+		AT_OUT=$(qm_at "$1" "${2:-5}") || return 1
+		at_tidy
+		return
+	fi
+	if [ "$PORT" = mm ]; then
+		AT_OUT=$(mmcli -m any --timeout=$((${2:-5} + 3)) --command="$1" 2>/dev/null) || return 1
+		[ -n "$AT_OUT" ] || return 1
+		AT_OUT=$(printf '%s\nOK\n' "${AT_OUT#response: }" | tr -d "\r\"\\\\' ")
+		return 0
+	fi
+	if ! ubus list at-daemon >/dev/null 2>&1; then
+		AT_OUT=$(tty_at "$PORT" "$1" "${2:-5}") || return 1
+		at_tidy
+		return
+	fi
+	esc=$(printf '%s' "$1" | sed 's/"/\\"/g')
+	AT_OUT=$(ubus -t $((${2:-5} + 3)) call at-daemon sendat \
+		"{\"at_port\":\"$PORT\",\"at_cmd\":\"$esc\",\"timeout\":${2:-5}}" 2>/dev/null) || return 1
+	AT_OUT=$(printf '%s\n' "$AT_OUT" | sed -n 's/^[[:space:]]*"response": "\(.*\)",\{0,1\}$/\1/p' |
+		sed 's/\\r//g; s/\\n/\n/g' | tr -d '"\\ ')
+	[ -n "$AT_OUT" ]
+}
+
+at_tidy() {
+	AT_OUT=$(printf '%s\n' "$AT_OUT" | grep -v '^AT' | tr -d "\r\"\\\\' " | grep .)
+	[ -n "$AT_OUT" ] || return 1
+	case "$NL$AT_OUT$NL" in
+	*"${NL}OK$NL"*|*ERROR*) ;;
+	*) AT_OUT=$(printf '%s\nOK\n' "$AT_OUT") ;;
+	esac
+	return 0
+}
+
+tty_at() {
+	command -v sms_tool >/dev/null || return 1
+	if command -v timeout >/dev/null; then
+		timeout $(($3 + 3)) sms_tool -d "$1" at "$2" 2>/dev/null
+	else
+		sms_tool -d "$1" at "$2" 2>/dev/null
+	fi
+}
+
+qm_port() {
+	uci -q show qmodem | sed -n "s/^qmodem\.[^.]*\.at_port='\(.*\)'$/\1/p" | head -n 1
+}
+
+qm_tool() {
+	command -v tom_modem >/dev/null || command -v sms_tool_q >/dev/null
+}
+
+qm_at() {
+	local p k t=$2
+
+	p=$(qm_port)
+	case "$p" in /dev/*[!A-Za-z0-9_/.-]*|'') return 1 ;; esac
+	k=$(printf '%s' "$p" | tr -c 'A-Za-z0-9_' '_')
+	mkdir -p /var/lock
+	(
+		flock -x 9 || exit 1
+		if [ "$(uci -q get qmodem.main.at_tool)" = 1 ] || ! command -v tom_modem >/dev/null; then
+			sms_tool_q -d "$p" at "$1"
+		else
+			tom_modem -d "$p" -o a -c "$1" -t "$t"
+		fi
+	) 9>"/var/lock/qmodem-at-$k.lock" 2>/dev/null
+}
+
+g5_port() {
+	uci -q get 5gmodem.@5gmodem[0].at_port || uci -q get 5gmodem.@5gmodem[0].device
+}
+
+at_want() {
+	local n=0
+
+	while [ "$n" -lt "${3:-3}" ]; do
+		if at "$1" 5; then
+			case "$AT_OUT" in
+			*"$2"*) return 0 ;;
+			esac
+		fi
+		n=$((n + 1))
+		[ "$n" -lt "${3:-3}" ] && sleep $((n * 2))
+	done
+	return 1
+}
+
+port_ok() {
+	local keep=$PORT
+
+	PORT=$1
+	at_want 'AT+QNWLOCK=?' '+QNWLOCK:common/4g' && return 0
+	PORT=$keep
+	return 1
+}
+
+auto_ports() {
+	local t i v
+
+	[ -x "$G5_AT" ] && [ -n "$(g5_port)" ] && echo 5gmodem
+	pidof ModemManager >/dev/null && command -v mmcli >/dev/null && echo mm
+	qm_tool && [ -n "$(qm_port)" ] && echo qmodem
+	uci -q show qmodem | sed -n "s/^qmodem\.[^.]*\.at_port='\(.*\)'$/\1/p"
+	for t in /sys/class/tty/ttyUSB*; do
+		[ -e "$t/device" ] || continue
+		read -r i < "$t/device/../bInterfaceNumber" 2>/dev/null || continue
+		read -r v < "$t/device/../../idVendor" 2>/dev/null || continue
+		[ "$v" = 2c7c ] && [ "$i" = 02 ] && echo "/dev/${t##*/}"
+	done
+	uci -q get modeminfo.settings.comm
+}
+
+find_port() {
+	local p
+
+	PORT=
+	if [ "$PORT_MODE" = manual ]; then
+		case "$MANUAL_PORT" in
+		/dev/*[!A-Za-z0-9_/.-]*|'') ;;
+		/dev/*|mm|5gmodem|qmodem) port_ok "$MANUAL_PORT" ;;
+		esac
+	else
+		for p in $(auto_ports); do
+			case "$p" in /dev/*[!A-Za-z0-9_/.-]*) continue ;; esac
+			port_ok "$p" && break
+		done
+	fi
+	[ -n "$PORT" ]
+}
+
+read_serving() {
+	local l sc=
+
+	S_ST=err S_PCI= S_EAR= S_BAND= S_RSRP= S_RSRQ= S_RSSI= S_SINR= S_NR=0
+	at_want 'AT+QENG="servingcell"' '+QENG:servingcell' || return 1
+	IFS=$NL
+	for l in $AT_OUT; do
+		case "$l" in *+QENG:*) ;; *) continue ;; esac
+		l=${l#*+QENG:}
+		IFS=,
+		set -- $l
+		IFS=$NL
+		case "$1" in
+		servingcell)
+			sc=$2
+			case "$3" in
+			LTE)
+				shift 3
+				S_PCI=$5 S_EAR=$6 S_BAND=$7 S_RSRP=${11} S_RSRQ=${12} S_RSSI=${13} S_SINR=${14}
+				;;
+			NR5G-SA) S_NR=1 ;;
+			esac
+			;;
+		LTE)
+			S_PCI=$6 S_EAR=$7 S_BAND=$8 S_RSRP=${12} S_RSRQ=${13} S_RSSI=${14} S_SINR=${15}
+			;;
+		esac
+	done
+	IFS='
+'
+	case "$sc" in
+	NOCONN|CONNECT)
+		if [ -n "$S_PCI" ] && [ -n "$S_EAR" ]; then
+			S_ST=lte
+		elif [ "$S_NR" = 1 ]; then
+			S_ST=other
+		else
+			S_ST=none
+		fi
+		;;
+	SEARCH|LIMSRV) S_ST=none ;;
+	*) return 1 ;;
+	esac
+	return 0
+}
+
+read_lock() {
+	local l
+
+	L_VAL=
+	at_want 'AT+QNWLOCK="common/4g"' '+QNWLOCK:common/4g,' || return 1
+	IFS=$NL
+	for l in $AT_OUT; do
+		case "$l" in
+		*+QNWLOCK:common/4g,*) L_VAL=${l#*+QNWLOCK:common/4g,} ;;
+		esac
+	done
+	IFS='
+'
+	valid_lock "$L_VAL" || return 1
+	case "$L_VAL" in 0,*) L_VAL=0 ;; esac
+	return 0
+}
+
+valid_lock() {
+	local IFS=,
+
+	case "$1" in
+	''|*[!0-9,]*|,*|*,|*,,*) return 1 ;;
+	0|0,*) return 0 ;;
+	esac
+	set -- $1
+	[ "$#" -ge 3 ] && [ $(($# % 2)) = 1 ] && [ "$1" -eq $(($# / 2)) ]
+}
+
+lock_is() {
+	case "$1" in
+	0) case "$L_VAL" in 0|0,*) return 0 ;; esac; return 1 ;;
+	*) [ "$L_VAL" = "$1" ] ;;
+	esac
+}
+
+write_lock() {
+	# Discovery or a previous command may have blocked since the last tick.
+	other_lock_on && return 1
+	at "AT+QNWLOCK=\"common/4g\",$1" 5
+}
+
+set_lock() {
+	read_lock && lock_is "$1" && return 0
+	write_lock "$1"
+	read_lock || return 1
+	lock_is "$1" && return 0
+	write_lock 0
+	[ "$1" = 0 ] || write_lock "$1"
+	read_lock && lock_is "$1"
+}
+
+take_over() {
+	local saved
+
+	# L_VAL is the per-switch snapshot. ORIG survives until management ends.
+	read_lock || return 1
+	if [ -f "$ORIG" ]; then
+		read -r saved < "$ORIG" && valid_lock "$saved"
+		return
+	fi
+	mkdir -p "$DATA" || return 1
+	echo "$L_VAL" > "$ORIG.new" && mv "$ORIG.new" "$ORIG" || return 1
+	sync
+}
+
+cell_lock() {
+	eval "R=\"1,\$EAR_$1,\$PCI_$1\""
+}
+
+mobile() {
+	local ifc dev
+
+	# Prefer a current IP match, then the last known interface for this
+	# modem. Without either, only a single mobile interface is unambiguous.
+	M_IFC= M_DEV=
+	for ifc in $(ubus list 'network.interface.*' 2>/dev/null); do
+		ifc=${ifc#network.interface.}
+		dev=$(ifstatus "$ifc" 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+		case "$dev" in wwan*|rmnet*|mhi*|usb*) ;; *) continue ;; esac
+		if [ -n "$1" ]; then
+			case " $1 " in *" $dev "*) ;; *) continue ;; esac
+		elif [ -n "$DATA_PORT" ] && [ "$DATA_PORT" = "$PORT" ]; then
+			[ "$ifc" = "$DATA_IFC" ] && [ "$dev" = "$DATA_DEV" ] || continue
+		fi
+		[ -z "$M_IFC" ] || return 1
+		M_IFC=$ifc M_DEV=$dev
+	done
+	[ -n "$M_IFC" ]
+}
+
+# 0 = reachable, 1 = probes failed, 2 = no trustworthy check available.
+data_up() {
+	local rc=2
+
+	mobile || return 2
+	if command -v curl >/dev/null; then
+		curl --interface "$M_DEV" -o /dev/null -s -m 3 http://1.1.1.1/ 2>/dev/null && return 0
+		rc=1
+	fi
+	if command -v ping >/dev/null; then
+		ping -c 1 -W 2 -I "$M_DEV" 8.8.8.8 >/dev/null 2>&1 && return 0
+		rc=1
+	fi
+	return "$rc"
+}
+
+reconnect() {
+	local helper=${G5_AT%/*}/setopt.sh
+
+	mobile || return 2
+	other_lock_on && return 2
+	if [ "$PORT" = 5gmodem ] && [ -x "$helper" ]; then
+		"$helper" reconnect >/dev/null 2>&1 || return 1
+	else
+		ifup "$M_IFC" || return 1
+	fi
+}
+
+fix_data() {
+	local t0 rc limit=20
+
+	now
+	t0=$NOW
+	while :; do
+		data_up && return 0
+		rc=$?
+		now
+		if [ $((NOW - t0)) -ge "$limit" ]; then
+			[ "$rc" = 2 ] && return 2
+			if [ "$limit" = 30 ]; then
+				log "still no data after reconnecting"
+				return 1
+			fi
+			log "no data after the lock change, reconnecting"
+			reconnect || return "$?"
+			now
+			t0=$NOW
+			limit=30
+		fi
+		sleep 3
+	done
+}
+
+check_data() {
+	local ips addresses devices
+
+	if [ "$DATA_PORT" != "$PORT" ]; then
+		DATA_PORT= DATA_SEEN=0
+		STALE_SINCE=
+	fi
+	at_want 'AT+CGPADDR' '+CGPADDR:' 1 || { STALE_SINCE=; return 0; }
+	ips=$(printf '%s\n' "$AT_OUT" | awk -F, '
+		/\+CGPADDR:/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 != "0.0.0.0" { printf " %s ", $2 }')
+	[ -n "$ips" ] || { STALE_SINCE=; return 0; }
+	addresses=$(ip -4 -o addr show 2>/dev/null) || { STALE_SINCE=; return 0; }
+	devices=$(printf '%s\n' "$addresses" | awk -v ips="$ips" '
+		{ sub(/\/.*/, "", $4); sub(/@.*/, "", $2) }
+		index(ips, " " $4 " ") { printf "%s ", $2 }')
+	if [ -n "$devices" ]; then
+		DATA_PORT=$PORT
+		if mobile "$devices"; then
+			DATA_IFC=$M_IFC DATA_DEV=$M_DEV DATA_SEEN=1
+		else
+			# A known IP with no unique logical interface must not fall
+			# back to an unrelated modem while netifd is updating.
+			DATA_IFC= DATA_DEV= DATA_SEEN=0
+		fi
+		STALE_SINCE=
+		return 0
+	fi
+	[ "$DATA_SEEN" = 1 ] || return 0
+	now
+	[ -n "$STALE_SINCE" ] || STALE_SINCE=$NOW
+	[ $((NOW - STALE_SINCE)) -ge 20 ] || return 0
+	[ $((NOW - LAST_REDIAL)) -ge 120 ] || return 0
+	LAST_REDIAL=$NOW
+	STALE_SINCE=
+	reconnect && log "modem has a new address, reconnecting $M_IFC"
+	return 0
+}
+
+on_cell() {
+	local p e
+
+	[ "$S_ST" = lte ] || return 1
+	eval "p=\$PCI_$1 e=\$EAR_$1"
+	[ "$S_PCI" = "$p" ] && [ "$S_EAR" = "$e" ]
+}
+
+label() {
+	if [ "$1" -gt 0 ]; then
+		eval "R=\"\$PCI_$1/\$EAR_$1\""
+	else
+		R=open
+	fi
+}
+
+serving_idx() {
+	local i=1 p e
+
+	R=0
+	[ "$S_ST" = lte ] || return 0
+	while [ "$i" -le "$N" ]; do
+		eval "p=\$PCI_$i e=\$EAR_$i"
+		if [ "$p" = "$S_PCI" ] && [ "$e" = "$S_EAR" ]; then
+			R=$i
+			return 0
+		fi
+		i=$((i + 1))
+	done
+}
+
+record() {
+	local t
+
+	t=$(date +%s)
+	echo "$t|$1|$2|$3|$4|$5" >> "$HISTORY"
+	if [ "$(wc -l < "$HISTORY")" -gt 120 ]; then
+		tail -n 100 "$HISTORY" > "$HISTORY.new" && mv "$HISTORY.new" "$HISTORY"
+	fi
+	log "$1 to $2: $3, $5 after $4 s"
+}
+
+mark_fail() {
+	local f h
+
+	eval "f=\$((FAILS_$1 + 1))"
+	h=$RETRY
+	[ "$f" -gt 1 ] && h=$((RETRY << (f > 6 ? 6 : f - 1)))
+	[ "$h" -gt "$MAX_HOLD" ] && h=$MAX_HOLD
+	now
+	eval "FAILS_$1=$f HOLD_$1=$((NOW + h)) SEEN_$1=0"
+}
+
+held() {
+	local h
+
+	eval "h=\$HOLD_$1"
+	now
+	[ "$h" -gt "$NOW" ]
+}
+
+strong() {
+	case "$S_RSRP" in
+	-[0-9]*) [ "$S_RSRP" -ge "$MIN_RSRP" ] ;;
+	*) return 0 ;;
+	esac
+}
+
+wait_on() {
+	local p e t0 limit=${2:-$VERIFY}
+
+	eval "p=\$PCI_$1 e=\$EAR_$1"
+	now
+	t0=$NOW
+	while :; do
+		if read_serving && on_cell "$1" && strong; then
+			return 0
+		fi
+		now
+		[ $((NOW - t0)) -ge "$limit" ] && return 1
+		sleep 2
+	done
+}
+
+data_result() {
+	case "$1" in
+	0) DATA_STATE=up; SWITCH_RESULT=ok ;;
+	1) DATA_STATE=failed; SWITCH_RESULT=data_failed ;;
+	*) DATA_STATE=unknown; SWITCH_RESULT=data_unknown ;;
+	esac
+	now
+	LAST_DATA_TEST=$NOW
+}
+
+verify_data() {
+	local rc=0
+
+	fix_data || rc=$?
+	data_result "$rc"
+}
+
+restore_switch() {
+	if ! set_lock "$ROLLBACK"; then
+		STATE=lock_unknown
+		log "could not restore previous lock, will retry"
+		return 1
+	fi
+	DETAIL=
+	LOCK_OPEN=0
+	[ "$ROLLBACK" = 0 ] && LOCK_OPEN=1
+	ROLLBACK=
+	if [ "$TARGET" -gt 0 ]; then
+		STATE=wrong_cell
+		cell_lock "$TARGET"
+		if lock_is "$R" && wait_on "$TARGET"; then
+			STATE=locked
+		fi
+	else
+		STATE=unlisted_lock
+		[ "$LOCK_OPEN" = 1 ] && STATE=recovery
+		read_serving
+	fi
+	verify_data
+}
+
+go_cell() {
+	local i=$1 reason=$2 from to t0 limit=$VERIFY before
+
+	[ "$reason" = probe ] && limit=$PROBE_WAIT
+	label "$TARGET"
+	from=$R
+	label "$i"
+	to=$R
+	now
+	t0=$NOW
+	if ! take_over; then
+		STATE=lock_unknown
+		log "cannot read or save original lock, leaving modem unchanged"
+		return 2
+	fi
+	before=$L_VAL
+	STATE=switching
+	DETAIL="$to"
+	write_status
+	cell_lock "$i"
+	if set_lock "$R" && wait_on "$i" "$limit"; then
+		verify_data
+		record "$from" "$to" "$reason" $((NOW - t0)) "$SWITCH_RESULT"
+		TARGET=$i
+		RECOVERY=0
+		LIST_CHANGE=0
+		STATE=locked
+		LAST_LOCK=$NOW
+		PENDING=0
+		BAD_SINCE=
+		MISMATCH_SINCE=
+		ON_TARGET_SINCE=$NOW
+		return 0
+	fi
+	now
+	mark_fail "$i"
+	record "$from" "$to" "$reason" $((NOW - t0)) failed
+	if [ "$3" = rollback ]; then
+		ROLLBACK=$before
+		restore_switch
+	fi
+	return 1
+}
+
+all_lost() {
+	local from
+
+	if [ "$RECOVERY" = 0 ] || [ "$LOCK_OPEN" = 0 ]; then
+		label "$TARGET"
+		from=$R
+		take_over || { STATE=lock_unknown; return 1; }
+		now
+		local t0=$NOW
+		if set_lock 0; then
+			verify_data
+			record "$from" open all_cells_lost $((NOW - t0)) "$SWITCH_RESULT"
+			RECOVERY=1
+			TARGET=0
+			LOCK_OPEN=1
+			STATE=recovery
+			LAST_LOCK=$NOW
+			LAST_PROBE=$NOW
+		else
+			record "$from" open all_cells_lost 0 failed
+		fi
+	fi
+	BAD_SINCE=
+	MISMATCH_SINCE=
+}
+
+on_loss() {
+	local i=1
+
+	while [ "$i" -le "$N" ]; do
+		if [ "$i" != "$TARGET" ] && ! held "$i"; then
+			go_cell "$i" cell_lost && return 0
+			[ "$?" = 2 ] && return 1
+		fi
+		i=$((i + 1))
+	done
+	all_lost
+}
+
+phone_state() {
+	local k v st= off=0 sip=0 ring=0 f= previous=$PHONE
+
+	PHONE=none
+	if [ -f "$FXS_STATE" ] && pidof fxsd >/dev/null; then
+		f=$FXS_STATE
+	elif [ -f "$RJ11_STATE" ] && pidof aw1000-rj11d >/dev/null; then
+		f=$RJ11_STATE
+	fi
+	if [ -n "$f" ]; then
+		while IFS='=' read -r k v; do
+			case "$k" in
+			state) st=$v ;;
+			offhook) off=$v ;;
+			sipcall) sip=$v ;;
+			ringing) ring=$v ;;
+			esac
+		done < "$f"
+		PHONE=${st:-unknown}
+		[ "$sip" = 1 ] && PHONE=sipcall
+		[ "$off" = 1 ] && [ "$PHONE" = idle ] && PHONE=offhook
+		[ "$ring" = 1 ] && [ "$PHONE" = idle ] && PHONE=ringing
+	fi
+	case "$previous" in
+	none|idle) return 0 ;;
+	esac
+	case "$PHONE" in
+	none|idle)
+		now
+		PROT_UNTIL=$((NOW + GRACE))
+		;;
+	esac
+}
+
+phone_busy() {
+	now
+	case "$PHONE" in
+	sipcall) PROTECT=sip ;;
+	none|idle)
+		[ "$PROT_UNTIL" -gt "$NOW" ] || return 1
+		PROTECT=phone ;;
+	*) PROTECT=phone ;;
+	esac
+	return 0
+}
+
+voice_call() {
+	local l IFS=$NL
+
+	at 'AT+CLCC' 5 || return 2
+	case "$AT_OUT" in *ERROR*) return 2 ;; esac
+	for l in $AT_OUT; do
+		case "$l" in
+		OK|AT+CLCC) ;;
+		*+CLCC:*)
+			IFS=,
+			set -- ${l#*+CLCC:}
+			IFS=$NL
+			case "$4" in
+			0) return 0 ;;
+			1|2) ;;
+			*) return 2 ;;
+			esac
+			;;
+		*) return 2 ;;
+		esac
+	done
+	case "$NL$AT_OUT$NL" in
+	*"${NL}OK$NL"*) return 1 ;;
+	*) return 2 ;;
+	esac
+}
+
+sms_busy() {
+	local l c=
+
+	ps w 2>/dev/null | grep -v grep | grep -qE 'sms_tool.* send|send_sms' && return 0
+	if at_want 'AT+CPMS?' '+CPMS:' 2; then
+		IFS=$NL
+		for l in $AT_OUT; do
+			case "$l" in *+CPMS:*) c=${l#*+CPMS:} ;; esac
+		done
+		IFS='
+'
+		if [ -n "$c" ] && [ "$c" != "$SMS_LAST" ]; then
+			[ -n "$SMS_LAST" ] && {
+				now
+				SMS_UNTIL=$((NOW + SMS_HOLD))
+			}
+			SMS_LAST=$c
+		fi
+	fi
+	now
+	[ "$SMS_UNTIL" -gt "$NOW" ]
+}
+
+is_free() {
+	local rc
+
+	phone_state
+	phone_busy && return 1
+	rc=0
+	voice_call || rc=$?
+	if [ "$rc" = 0 ]; then
+		SIM_ACTIVE=1
+		PROTECT=call
+		return 1
+	fi
+	if [ "$rc" = 2 ]; then
+		PROTECT=unknown
+		return 1
+	fi
+	if [ "$SIM_ACTIVE" = 1 ]; then
+		SIM_ACTIVE=0
+		now
+		PROT_UNTIL=$((NOW + GRACE))
+		if [ "$GRACE" -gt 0 ]; then
+			PROTECT=call
+			return 1
+		fi
+	fi
+	if sms_busy; then
+		PROTECT=sms
+		return 1
+	fi
+	PROTECT=none
+	return 0
+}
+
+try_up() {
+	local i=$1 reason=$2
+
+	if ! is_free; then
+		[ "$PENDING" = "$i" ] || log "cell $i wanted, waiting for $PROTECT to finish"
+		PENDING=$i
+		return 1
+	fi
+	PENDING=0
+	if [ "$reason" = probe ]; then
+		now
+		LAST_PROBE=$NOW
+		PROBE_NEXT=$((i + 1))
+	fi
+	go_cell "$i" "$reason" rollback
+}
+
+read_neighbours() {
+	local l list= i p e r
+
+	NEIGH_OK=0
+	NEIGH_LIST=
+	if ! at_want 'AT+QENG="neighbourcell"' '+QENG:neighbourcell' 2 ||
+	   ! printf '%s\n' "$AT_OUT" | grep -qx OK; then
+		i=1
+		while [ "$i" -le "$N" ]; do
+			eval "SEEN_$i=0"
+			i=$((i + 1))
+		done
+		return 1
+	fi
+	IFS=$NL
+	for l in $AT_OUT; do
+		case "$l" in
+		*+QENG:neighbourcell*)
+			IFS=,
+			set -- ${l#*+QENG:}
+			IFS=$NL
+			if [ "$2" = LTE ]; then
+				list="$list $3:$4:$6"
+				[ "$3:$4" = "$S_EAR:$S_PCI" ] || NEIGH_OK=1
+			fi
+			;;
+		esac
+	done
+	IFS='
+'
+	NEIGH_LIST=${list# }
+	i=1
+	while [ "$i" -le "$N" ]; do
+		eval "p=\$PCI_$i e=\$EAR_$i"
+		r=
+		case "$list " in
+		*" $e:$p:"*)
+			r=${list##*" $e:$p:"}
+			r=${r%% *}
+			;;
+		esac
+		case "$r" in -[0-9]*) ;; *) r= ;; esac
+		if [ -n "$r" ] && [ "$r" -ge "$MIN_RSRP" ]; then
+			eval "SEEN_$i=\$((SEEN_$i + 1))"
+		else
+			eval "SEEN_$i=0"
+		fi
+		i=$((i + 1))
+	done
+	return 0
+}
+
+probe_time() {
+	local cur from to
+
+	[ "$PROBE_SCHED" = 1 ] || return 0
+	hhmm "$PROBE_FROM" || return 1
+	from=$R
+	hhmm "$PROBE_TO" || return 1
+	to=$R
+	hhmm "$(date +%H:%M)" || return 1
+	cur=$R
+	[ "$from" != "$to" ] || return 1
+	if [ "$from" -lt "$to" ]; then
+		[ "$cur" -ge "$from" ] && [ "$cur" -lt "$to" ]
+	elif [ "$from" -gt "$to" ]; then
+		[ "$cur" -ge "$from" ] || [ "$cur" -lt "$to" ]
+	fi
+}
+
+look_up() {
+	local i=1 limit=$N seen every
+
+	now
+	[ "$TARGET" -gt 0 ] && limit=$((TARGET - 1))
+	every=$NEIGH_EVERY
+	[ "$limit" -gt 0 ] || every=$((NEIGH_EVERY * 4))
+	if [ $((NOW - LAST_NEIGH)) -ge "$every" ]; then
+		LAST_NEIGH=$NOW
+		read_neighbours
+	fi
+	[ "$limit" -gt 0 ] || { PENDING=0; return 0; }
+	while [ "$i" -le "$limit" ]; do
+		eval "seen=\$SEEN_$i"
+		if [ "$seen" -ge 2 ] && ! held "$i"; then
+			try_up "$i" higher_returned
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	# No higher neighbour still qualifies. Re-evaluate any scheduled probe.
+	PENDING=0
+	[ "$PROBE" = 1 ] || return 0
+	now
+	if [ "$S_ST" = lte ]; then
+		[ $((NOW - LAST_PROBE)) -ge "$PROBE_EVERY" ] || return 0
+		probe_time || return 0
+	else
+		[ $((NOW - LAST_PROBE)) -ge "$RETRY" ] || return 0
+	fi
+	[ "$PROBE_NEXT" -le "$limit" ] || PROBE_NEXT=1
+	i=$PROBE_NEXT
+	seen=0
+	while held "$i"; do
+		seen=$((seen + 1))
+		[ "$seen" -lt "$limit" ] || return 0
+		i=$((i % limit + 1))
+	done
+	try_up "$i" probe
+}
+
+cell_state() {
+	local i=$1 seen
+
+	if [ "$i" = "$SERVING_IDX" ]; then
+		R=active
+		return 0
+	fi
+	if held "$i"; then
+		R=unavailable
+		return 0
+	fi
+	eval "seen=\$SEEN_$i"
+	if [ "$seen" -gt 0 ]; then
+		R=available
+	else
+		R=unknown
+	fi
+}
+
+write_status() {
+	local i=1 f=$STATUS.new
+
+	serving_idx
+	SERVING_IDX=$R
+	now
+	{
+		echo "enabled=$ENABLED"
+		echo "state=$STATE"
+		echo "detail=$DETAIL"
+		echo "port=$PORT"
+		echo "port_mode=${PORT_MODE:-auto}"
+		echo "serving=$S_ST"
+		echo "data=$DATA_STATE"
+		echo "pci=$S_PCI"
+		echo "earfcn=$S_EAR"
+		echo "band=$S_BAND"
+		echo "rsrp=$S_RSRP"
+		echo "rsrq=$S_RSRQ"
+		echo "rssi=$S_RSSI"
+		echo "sinr=$S_SINR"
+		echo "priority=$SERVING_IDX"
+		echo "target=$TARGET"
+		echo "count=$N"
+		echo "list=$LIST"
+		echo "list_name=$LIST_NAME"
+		echo "phone=$PHONE"
+		echo "protect=$PROTECT"
+		echo "pending=$PENDING"
+		echo "neighbours=$NEIGH_OK"
+		echo "nearby=$NEIGH_LIST"
+		echo "updated=$(date +%s)"
+		while [ "$i" -le "$N" ]; do
+			cell_state "$i"
+			eval "echo \"cell_$i=\$PCI_$i,\$EAR_$i,$R\""
+			i=$((i + 1))
+		done
+	} > "$f" && mv "$f" "$STATUS"
+}
+
+turn_off() {
+	[ -f "$ORIG" ] || return 0
+	local saved
+
+	other_lock_on && return 1
+	case "$OFF_ACTION" in
+	keep) ;;
+	clear)
+		set_lock 0 || return 1
+		;;
+	*)
+		if ! read -r saved < "$ORIG" || ! valid_lock "$saved"; then
+			log "invalid original lock, leaving modem unchanged"
+			return 1
+		fi
+		set_lock "$saved" || return 1
+		;;
+	esac
+	rm -f "$ORIG" || return 1
+	sync
+	[ "$OFF_ACTION" = keep ] || verify_data
+	log "stopped managing the lock (${OFF_ACTION:-restore})"
+	return 0
+}
+
+startup_target() {
+	local i=1 want
+
+	TARGET=0
+	RECOVERY=1
+	STARTED=0
+	read_lock || return 1
+	STARTED=1
+	now
+	LAST_LOCK=$NOW
+	LOCK_OPEN=0
+	lock_is 0 && LOCK_OPEN=1
+	while [ "$i" -le "$N" ]; do
+		cell_lock "$i"
+		want=$R
+		if [ "$L_VAL" = "$want" ]; then
+			TARGET=$i
+			RECOVERY=0
+			now
+			ON_TARGET_SINCE=$NOW
+			return 0
+		fi
+		i=$((i + 1))
+	done
+	return 0
+}
+
+tick_on() {
+	local weak=0 want rc
+
+	if other_lock_on; then
+		STATE=other_lock
+		STALE_SINCE=
+		DATA_SEEN=0
+		phone_state
+		return
+	fi
+	if [ -n "$ROLLBACK" ]; then
+		STATE=lock_unknown
+		is_free && restore_switch
+		return
+	fi
+	check_list
+	if [ "$N" = 0 ]; then
+		STATE=no_cells
+		[ "$LIST" = none ] && STATE=no_list
+		if watched && [ $((NOW - LAST_NEIGH)) -ge "$NEIGH_EVERY" ]; then
+			LAST_NEIGH=$NOW
+			read_neighbours
+		fi
+		return
+	fi
+	phone_state
+	phone_busy || PROTECT=none
+	if [ "$S_ST" = other ]; then
+		STATE=other_radio
+		BAD_SINCE=
+		MISMATCH_SINCE=
+		return
+	fi
+	now
+	if [ "$STARTED" = 0 ] || { [ "$RECOVERY" = 1 ] && [ $((NOW - LAST_LOCK)) -ge 30 ]; }; then
+		startup_target || { STATE=lock_unknown; return; }
+	fi
+	if [ $((NOW - LAST_DATA)) -ge 30 ]; then
+		LAST_DATA=$NOW
+		check_data
+		if [ "$DATA_STATE" != up ] && [ -n "$DATA_STATE" ] && [ $((NOW - LAST_DATA_TEST)) -ge 120 ]; then
+			rc=0
+			data_up || rc=$?
+			data_result "$rc"
+		fi
+	fi
+
+	serving_idx
+	want=$R
+
+	if [ "$RECOVERY" = 1 ]; then
+		STATE=recovery
+		[ "$LIST_CHANGE" = 1 ] && STATE=list_change
+		if [ "$LOCK_OPEN" = 0 ]; then
+			STATE=unlisted_lock
+			# A lock outside the list can prevent service even with probes off.
+			if [ "$S_ST" = none ]; then
+				[ -n "$BAD_SINCE" ] || BAD_SINCE=$NOW
+				if [ $((NOW - BAD_SINCE)) -ge "$LOST_SECS" ]; then
+					on_loss
+				fi
+				return
+			fi
+		fi
+		BAD_SINCE=
+		if [ "$want" -gt 0 ] && strong && ! held "$want"; then
+			try_up "$want" cell_returned
+		else
+			look_up
+		fi
+		return
+	fi
+
+	case "$S_RSRP" in
+	-[0-9]*) [ "$S_RSRP" -lt "$MIN_RSRP" ] && weak=1 ;;
+	esac
+	if [ "$S_ST" = none ] || [ "$weak" = 1 ]; then
+		[ -n "$BAD_SINCE" ] || BAD_SINCE=$NOW
+		STATE=signal_lost
+		if [ $((NOW - BAD_SINCE)) -ge "$LOST_SECS" ]; then
+			held "$TARGET" || mark_fail "$TARGET"
+			on_loss
+		fi
+		return
+	fi
+	BAD_SINCE=
+
+	if [ "$want" != "$TARGET" ]; then
+		[ -n "$MISMATCH_SINCE" ] || MISMATCH_SINCE=$NOW
+		STATE=wrong_cell
+		[ $((NOW - MISMATCH_SINCE)) -ge "$LOST_SECS" ] || return
+		if is_free; then
+			MISMATCH_SINCE=
+			rc=0
+			go_cell "$TARGET" lock_lost || rc=$?
+			[ "$rc" = 1 ] && on_loss
+		fi
+		return
+	fi
+	MISMATCH_SINCE=
+
+	# A manual unlock may leave the serving PCI and EARFCN unchanged.
+	if [ $((NOW - LAST_LOCK)) -ge 30 ]; then
+		read_lock || { STATE=lock_unknown; return; }
+		cell_lock "$TARGET"
+		if ! lock_is "$R"; then
+			STATE=wrong_cell
+			is_free && go_cell "$TARGET" lock_lost
+			return
+		fi
+		LAST_LOCK=$NOW
+	fi
+	STATE=locked
+	local f
+
+	eval "f=\$FAILS_$TARGET"
+	if [ "$f" -gt 0 ] && [ $((NOW - ON_TARGET_SINCE)) -ge "$STABLE_SECS" ]; then
+		eval "FAILS_$TARGET=0"
+	fi
+	look_up
+}
+
+watched() {
+	local t
+
+	[ -f "$WANTED" ] || return 1
+	read -r t < "$WANTED" 2>/dev/null
+	now
+	case "$t" in ''|*[!0-9]*) return 1 ;; esac
+	[ $((NOW - t)) -lt 60 ]
+}
+
+calm_sleep() {
+	now
+	if [ "$STATE" = locked ] && [ "$PENDING" = 0 ]; then
+		[ "$CALM_SINCE" -gt 0 ] || CALM_SINCE=$NOW
+	else
+		CALM_SINCE=0
+	fi
+	if [ "$CALM_SINCE" -gt 0 ] && [ $((NOW - CALM_SINCE)) -ge 60 ] && [ "$INTERVAL" -lt 15 ]; then
+		sleep 15
+	else
+		sleep "$INTERVAL"
+	fi
+}
+
+release() {
+	[ -f "$ORIG" ] || return 0
+	load_config
+	if other_lock_on; then
+		echo "firmware PCI lock is active, lock left as it is" >&2
+		return 1
+	fi
+	[ "$OFF_ACTION" != keep ] || { turn_off; return; }
+	find_port || {
+		echo "no working AT port, lock left as it is" >&2
+		return 1
+	}
+	if ! is_free; then
+		echo "a call or SMS is active, lock left as it is" >&2
+		return 1
+	fi
+	OFF_ACTION=${OFF_ACTION:-restore}
+	turn_off
+}
+
+main() {
+	mkdir -p "$RUN"
+	rm -f "$DATA"/ca_* 2>/dev/null
+	load_config
+	[ -f "$HISTORY" ] || : > "$HISTORY"
+	STATE=no_modem
+	write_status
+
+	while :; do
+		if [ "$ENABLED" != 1 ] && [ ! -f "$ORIG" ] && ! watched; then
+			STATE=off
+			write_status
+			sleep 10
+			continue
+		fi
+		if [ -z "$PORT" ]; then
+			if find_port; then
+				AT_FAILS=0
+				log "using AT port $PORT"
+			else
+				STATE=no_modem
+				DETAIL=
+				S_ST=err
+				write_status
+				sleep 10
+				continue
+			fi
+		fi
+
+		if read_serving; then
+			AT_FAILS=0
+		else
+			AT_FAILS=$((AT_FAILS + 1))
+			STATE=no_answer
+			write_status
+			[ "$AT_FAILS" -ge 3 ] && PORT=
+			sleep $((INTERVAL * AT_FAILS > 30 ? 30 : INTERVAL * AT_FAILS))
+			continue
+		fi
+
+		now
+		if [ "$ENABLED" = 1 ]; then
+			DETAIL=
+			tick_on
+			write_status
+			calm_sleep
+		else
+			STATE=off
+			phone_state
+			if [ $((NOW - LAST_NEIGH)) -ge "$NEIGH_EVERY" ]; then
+				LAST_NEIGH=$NOW
+				read_neighbours
+			fi
+			if [ -f "$ORIG" ] && is_free; then
+				turn_off
+			fi
+			write_status
+			sleep 10
+		fi
+	done
+}
+
+case "$1" in
+release) release ;;
+*) main ;;
+esac

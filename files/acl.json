@@ -1,0 +1,18 @@
+{
+	"luci-app-auto-pci-cell": {
+		"description": "Grant access to Auto Pci Cell",
+		"read": {
+			"ubus": {
+				"auto-pci-cell": [ "status", "ports", "test_port" ],
+				"fxs": [ "status" ]
+			},
+			"uci": [ "auto-pci-cell" ]
+		},
+		"write": {
+			"ubus": {
+				"auto-pci-cell": [ "clear_history" ]
+			},
+			"uci": [ "auto-pci-cell" ]
+		}
+	}
+}
