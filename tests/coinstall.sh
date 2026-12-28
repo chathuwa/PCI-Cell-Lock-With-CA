@@ -1,0 +1,57 @@
+#!/bin/sh
+# Exercise apk's package database and file ownership in a disposable root.
+# OpenWrt service hooks are tested separately by tests/package.sh.
+set -eu
+cd "$(dirname "$0")/.."
+version=$(sed -n 's/^PKG_VERSION:=//p' Makefile)
+release=$(sed -n 's/^PKG_RELEASE:=//p' Makefile)
+ca="$PWD/dist/auto-pci-cell-ca-$version-r$release.apk"
+original="$PWD/dist/auto-pci-cell-0.5.0-r1.apk"
+previous="$PWD/dist/auto-pci-cell-0.6.1-r1.apk"
+box=$(mktemp -d /tmp/auto-pci-coinstall.XXXXXX)
+trap 'case "$box" in /tmp/auto-pci-coinstall.??????) rm -rf "$box" ;; esac' EXIT
+
+mkdir "$box/deps"
+echo 'Offline test dependencies' > "$box/deps/fixture"
+apk mkpkg --info 'name:fixture' --info 'version:1-r0' --info 'arch:noarch' \
+	--info 'provides:libc=1 luci-base=1 rpcd=1 jshn=1' --files "$box/deps" --output "$box/fixture.apk"
+
+test_apk() {
+	apk --root "$root" --no-progress --allow-untrusted --no-network --no-scripts --force-non-repository "$@"
+}
+
+check_pair() {
+	local root="$box/$1" first="$2" second="$3" keep="$4" remove="$5"
+	mkdir "$root"
+	test_apk --initdb add "$box/fixture.apk" "$first"
+	echo '# saved user settings' >> "$root/etc/config/$keep"
+	mkdir -p "$root/etc/$keep" "$root/var/run/$keep"
+	echo '1,400,175' > "$root/etc/$keep/original"
+	echo 'user history' > "$root/var/run/$keep/history"
+	# Only app files belong in the comparison. apk updates its own world and log.
+	(cd "$root" && find etc/config etc/init.d "etc/$keep" "var/run/$keep" www usr lib/apk/packages \
+		-type f -exec sha256sum {} \;) > "$box/saved"
+	test "$(wc -l < "$box/saved")" -ge 12
+	test_apk add "$second"
+	apk --root "$root" info -e auto-pci-cell auto-pci-cell-ca
+	for name in auto-pci-cell auto-pci-cell-ca; do
+		test -s "$root/etc/config/$name"
+		test -x "$root/etc/init.d/$name"
+		test -x "$root/usr/libexec/rpcd/$name"
+		test -f "$root/www/luci-static/resources/view/$name.js"
+		test -f "$root/usr/share/luci/menu.d/luci-app-$name.json"
+		test -f "$root/usr/share/rpcd/acl.d/luci-app-$name.json"
+	done
+	test -x "$root/usr/sbin/auto-pci-cell"
+	test -x "$root/usr/sbin/auto-pci-ca"
+	(cd "$root" && sha256sum -c "$box/saved" >/dev/null)
+	test_apk del "$remove"
+	apk --root "$root" info -e "$keep"
+	test ! -e "$root/etc/init.d/$remove"
+	(cd "$root" && sha256sum -c "$box/saved" >/dev/null)
+	echo "ok $1 preserved $keep files and settings after adding and removing $remove"
+}
+
+check_pair original-first "$original" "$ca" auto-pci-cell auto-pci-cell-ca
+check_pair ca-first "$ca" "$original" auto-pci-cell-ca auto-pci-cell
+check_pair previous-ca "$previous" "$ca" auto-pci-cell auto-pci-cell-ca

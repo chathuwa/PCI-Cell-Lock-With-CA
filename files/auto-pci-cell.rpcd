@@ -2,11 +2,17 @@
 
 . /usr/share/libubox/jshn.sh
 
-RUN=${APC_RUN:-/var/run/auto-pci-cell}
+RUN=${APC_RUN:-/var/run/auto-pci-cell-ca}
 STATUS=$RUN/status
 HISTORY=$RUN/history
 G5_AT=/usr/share/5gmodem/atcmd.sh
-ORIG=${APC_DATA:-/etc/auto-pci-cell}/original
+ORIG=${APC_DATA:-/etc/auto-pci-cell-ca}/original
+PEER_ORIG=${APC_PEER_ORIG:-/etc/auto-pci-cell/original}
+PEER_INIT=/etc/init.d/auto-pci-cell
+
+peer_lock_on() {
+	[ -f "$PEER_ORIG" ] || { [ -f "$PEER_INIT" ] && [ "$(uci -q get auto-pci-cell.main.enabled)" = 1 ]; }
+}
 
 status_row() {
 	local values="$2," key
@@ -23,12 +29,12 @@ status_row() {
 }
 
 status() {
-	local k v tmp=/tmp/auto-pci-cell.$$
+	local k v tmp=/tmp/auto-pci-cell-ca.$$
 
 	mkdir -p "$RUN" && cut -d. -f1 /proc/uptime > "$RUN/wanted"
 
 	json_init
-	json_add_boolean running "$(pidof auto-pci-cell >/dev/null && echo 1 || echo 0)"
+	json_add_boolean running "$(pidof auto-pci-ca >/dev/null && echo 1 || echo 0)"
 	json_add_boolean atd "$(ubus list at-daemon >/dev/null 2>&1 && echo 1 || echo 0)"
 	json_add_boolean mm "$(pidof ModemManager >/dev/null && echo 1 || echo 0)"
 	json_add_boolean smstool "$(command -v sms_tool >/dev/null && echo 1 || echo 0)"
@@ -85,6 +91,7 @@ qm_at() {
 	mkdir -p /var/lock
 	(
 		flock -x 9 || exit 1
+		peer_lock_on && exit 1
 		if [ "$(uci -q get qmodem.main.at_tool)" = 1 ] || ! command -v tom_modem >/dev/null; then
 			sms_tool_q -d "$p" at "$1"
 		else
@@ -109,6 +116,7 @@ ports() {
 }
 
 send() {
+	peer_lock_on && return 1
 	if [ "$1" = 5gmodem ]; then
 		"$G5_AT" "$(uci -q get 5gmodem.@5gmodem[0].at_port || uci -q get 5gmodem.@5gmodem[0].device)" \
 			"$(printf '%s' "$2" | sed 's/\\"/"/g')" 8 2>/dev/null | grep -v '^AT' | tr -d '\r"'
@@ -140,6 +148,12 @@ test_port() {
 	json_load "$input"
 	json_get_var port port
 	json_init
+	if peer_lock_on; then
+		json_add_boolean ok 0
+		json_add_string error "Turn off Auto Pci Cell and wait for its lock to be released before testing the port."
+		json_dump
+		return
+	fi
 	case "$port" in
 	/dev/tty*[!A-Za-z0-9_/.-]*|'')
 		json_add_boolean ok 0

@@ -38,22 +38,34 @@ The daemon reads [`AT+QCAINFO`](https://www.quectel.com/content/uploads/2024/05/
 
 ## Install
 
-Fresh installations start turned off with an empty list. Copy the package to `/tmp` on the router, install it, then log out of LuCI and back in. In **Services → Auto Pci Cell with CA**, add your cells, order them by preference, turn the service on and choose **Save & Apply**. On upgrades, check any existing rows before enabling the service. Older configurations may include sample cells.
+**Version 0.7.0 installs alongside Auto Pci Cell.** The new package is `auto-pci-cell-ca`. It has its own LuCI page, service, settings, history and saved lock. Installation leaves `auto-pci-cell` and its settings in place. The CA app starts with automatic locking off and an empty list.
 
-On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-0.6.1-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.6.1/auto-pci-cell-0.6.1-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.6.1/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
+On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-ca-0.7.0-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.7.0/auto-pci-cell-ca-0.7.0-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.7.0/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
 
     cd /tmp
-    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-0.6.1-r1.apk
+    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-ca-0.7.0-r1.apk
 
 On MyWRT, [build the IPK](#build) and install it with opkg.
 
-    opkg install /tmp/auto-pci-cell_0.6.1-1_all.ipk
+    opkg install /tmp/auto-pci-cell-ca_0.7.0-1_all.ipk
+
+Log out of LuCI and back in. Open **Services → Auto Pci Cell with CA**, add your cells and order them by preference.
+
+### Switching between apps
+
+Keep both apps installed, but enable automatic locking in only one at a time. Turn off the current app in LuCI, choose **Save & Apply** and wait for it to finish releasing the lock before enabling the other app. The CA app pauses modem polling, lock changes and reconnects while the original app is enabled or has a pending release. It resumes automatically when the original app finishes.
+
+**If you installed CA v0.6.0 or v0.6.1**, those builds used the original package name. Installing v0.7.0 leaves that older build in place, so you may see two entries called **Auto Pci Cell with CA**. The older page ends in `/auto-pci-cell` and the new one ends in `/auto-pci-cell-ca`. Settings are separate and are not copied automatically.
+
+To restore the original app in that case, back up `/etc/config/auto-pci-cell`, disable locking on the older page and wait until `/etc/auto-pci-cell/original` is gone. Then replace the older package with your original Auto Pci Cell build, such as [v0.5.0](dist/auto-pci-cell-0.5.0-r1.apk). Check the cell list before enabling it. If you already have the original app, leave it installed.
+
+### Firmware lock and removal
 
 MyWRT has its own PCI Lock. While it is on, this app pauses lock changes and reconnects. To give this app control, turn off the firmware lock.
 
     uci set pcilock.cfg.enabled=0; uci commit pcilock; /etc/init.d/pcilock disable
 
-To remove the app, turn it off while the modem is reachable and idle. Allow the selected restore, keep or clear action to finish. Then use `opkg remove auto-pci-cell` or `apk del auto-pci-cell`. If removal reports a failed release, keep `/etc/auto-pci-cell/original`. If the package was removed, reinstall it so it can finish the release. Retry removal once the modem is available.
+To remove the CA app, turn it off while the modem is reachable and idle. Allow the selected restore, keep or clear action to finish. Then use `opkg remove auto-pci-cell-ca` or `apk del auto-pci-cell-ca`. If removal reports a failed release, keep `/etc/auto-pci-cell-ca/original`. If the package was removed, reinstall it so it can finish the release. Retry removal once the modem is available.
 
 ## Trying better cells
 
@@ -71,6 +83,8 @@ Run these offline checks from the project root with a POSIX shell, GNU utilities
     sh tests/data.sh
     sh tests/package.sh
     node tests/ui.cjs
+
+After building the APK, run `sh tests/coinstall.sh` in a disposable Linux environment with apk-tools 3 and permission to create an APK database. It installs the actual packages in both orders under temporary roots, checks file hashes and removes one package at a time. It uses offline dependency stand-ins and skips OpenWrt service hooks.
 
 ## Build
 

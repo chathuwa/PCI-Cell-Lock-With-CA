@@ -1,14 +1,14 @@
 {
-	"admin/services/auto-pci-cell": {
+	"admin/services/auto-pci-cell-ca": {
 		"title": "Auto Pci Cell with CA",
-		"order": 61,
+		"order": 62,
 		"action": {
 			"type": "view",
-			"path": "auto-pci-cell"
+			"path": "auto-pci-cell-ca"
 		},
 		"depends": {
-			"acl": [ "luci-app-auto-pci-cell" ],
-			"uci": { "auto-pci-cell": true }
+			"acl": [ "luci-app-auto-pci-cell-ca" ],
+			"uci": { "auto-pci-cell-ca": true }
 		}
 	}
 }

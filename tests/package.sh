@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build an IPK with a local SDK fixture and exercise both removal hooks offline.
+# Build an IPK with a local SDK fixture and exercise the package hooks offline.
 set -eu
 cd "$(dirname "$0")/.."
 # The fixture substitutes these paths into build.sh. Keep them free of
@@ -9,17 +9,23 @@ trap 'case "$box" in /tmp/auto-pci-package.??????) rm -rf "$box" ;; esac' EXIT
 src=$box/src
 sdk=$box/cache/openwrt-sdk-test
 dist=$src/dist
-mkdir -p "$dist" "$box/tools" "$box/cache" "$box/launch/package/auto-pci-cell"
+mkdir -p "$dist" "$box/tools" "$box/cache" "$box/launch/package/auto-pci-cell-ca"
 cp -R Makefile files "$src/"
 version=$(sed -n 's/^PKG_VERSION:=//p' Makefile)
 release=$(sed -n 's/^PKG_RELEASE:=//p' Makefile)
-export apk_name="auto-pci-cell-$version-r$release.apk"
-ipk_name="auto-pci-cell_$version-${release}_all.ipk"
+export apk_name="auto-pci-cell-ca-$version-r$release.apk"
+ipk_name="auto-pci-cell-ca_$version-${release}_all.ipk"
+original_apk="auto-pci-cell-$version-r$release.apk"
+original_ipk="auto-pci-cell_$version-${release}_all.ipk"
 sed "s|/src/|$src/|g; s|/cache/|$box/cache/|g" build.sh > "$src/build.sh"
 cat > "$box/tools/make" <<'EOF'
 #!/bin/sh
 if [ "$1" = defconfig ]; then touch .config; fi
-if [ "$1" = package/auto-pci-cell/compile ] && [ "$produce" = 1 ]; then
+case "$1" in
+defconfig|package/auto-pci-cell-ca/clean|package/auto-pci-cell-ca/compile) ;;
+*) echo "Unexpected make target $1" >&2; exit 1 ;;
+esac
+if [ "$1" = package/auto-pci-cell-ca/compile ] && [ "$produce" = 1 ]; then
 	echo fresh > "bin/packages/$apk_name"
 fi
 EOF
@@ -35,10 +41,10 @@ build() {
 }
 
 # No SDK must fail before modifying the caller's package tree or config.
-touch "$box/launch/package/auto-pci-cell/mine" "$box/launch/.config"
+touch "$box/launch/package/auto-pci-cell-ca/mine" "$box/launch/.config"
 mkdir -p "$box/launch/feeds/luci" "$box/launch/bin/packages"
 if build; then fail 'build succeeded without an SDK'; fi
-[ -f "$box/launch/package/auto-pci-cell/mine" ] && [ ! -s "$box/launch/.config" ] ||
+[ -f "$box/launch/package/auto-pci-cell-ca/mine" ] && [ ! -s "$box/launch/.config" ] ||
 	fail 'missing SDK modified the calling directory'
 
 mkdir -p "$sdk/bin/packages" "$sdk/package" "$sdk/scripts" "$sdk/feeds/luci"
@@ -48,7 +54,14 @@ touch "$sdk/Makefile"
 printf '#!/bin/sh\nexit 0\n' > "$sdk/scripts/feeds"
 chmod +x "$sdk/scripts/feeds"
 echo stale > "$sdk/bin/packages/$apk_name"
-echo old > "$sdk/bin/packages/auto-pci-cell-0.4.1-r1.apk"
+echo old > "$sdk/bin/packages/auto-pci-cell-ca-0.4.1-r1.apk"
+# A cached SDK and output directory can also contain the original app.
+mkdir "$sdk/package/auto-pci-cell"
+echo original > "$sdk/package/auto-pci-cell/Makefile"
+echo CONFIG_PACKAGE_auto-pci-cell=y > "$sdk/.config"
+echo original > "$sdk/bin/packages/$original_apk"
+echo original > "$dist/$original_apk"
+echo original > "$dist/$original_ipk"
 echo keep > "$dist/other.apk"
 echo keep > "$dist/other.ipk"
 produce=0
@@ -57,21 +70,111 @@ mkdir "$box/cache/openwrt-sdk-incomplete"
 produce=1
 build || { cat "$box/log" >&2; exit 1; }
 [ "$(cat "$dist/$apk_name")" = fresh ] || fail 'missing fresh APK'
-[ ! -e "$dist/auto-pci-cell-0.4.1-r1.apk" ] || fail 'published a cached older APK'
+[ ! -e "$dist/auto-pci-cell-ca-0.4.1-r1.apk" ] || fail 'published a cached older APK'
 [ -s "$dist/other.apk" ] && [ -s "$dist/other.ipk" ] || fail 'removed unrelated dist files'
+for f in "$sdk/package/auto-pci-cell/Makefile" "$sdk/bin/packages/$original_apk" "$dist/$original_apk" "$dist/$original_ipk"; do
+	grep -qx original "$f" || fail "changed original app file $f"
+done
+grep -qx CONFIG_PACKAGE_auto-pci-cell=y "$sdk/.config" || fail 'changed original app SDK selection'
+grep -qx CONFIG_PACKAGE_auto-pci-cell-ca=m "$sdk/.config" || fail 'did not select CA package in SDK'
+cmp Makefile "$sdk/package/auto-pci-cell-ca/Makefile"
+grep -qx 'PKG_NAME:=auto-pci-cell-ca' Makefile || fail 'incorrect APK package name'
+grep -qx '/etc/config/auto-pci-cell-ca' Makefile || fail 'wrong APK config path'
 
 tar -xzf "$dist/$ipk_name" -C "$box"
-tar -xzf "$box/data.tar.gz" -C "$box"
-cmp files/auto-pci-cell "$box/usr/sbin/auto-pci-cell"
-cmp files/auto-pci-cell.rpcd "$box/usr/libexec/rpcd/auto-pci-cell"
-cmp files/auto-pci-cell.js "$box/www/luci-static/resources/view/auto-pci-cell.js"
-tar -xzf "$box/control.tar.gz" -C "$box" ./prerm
-sed -n '/^define Package\/auto-pci-cell\/prerm$/,/^endef$/ {
+mkdir "$box/data"
+tar -xzf "$box/data.tar.gz" -C "$box/data"
+tar -xzf "$box/control.tar.gz" -C "$box"
+grep -qx 'Package: auto-pci-cell-ca' "$box/control" || fail 'incorrect IPK package name'
+grep -qx '/etc/config/auto-pci-cell-ca' "$box/conffiles" || fail 'wrong IPK config path'
+# Both formats must own exactly these files and no paths belonging to the original app.
+cat > "$box/paths" <<'EOF'
+auto-pci-cell /usr/sbin/auto-pci-ca
+auto-pci-cell.init /etc/init.d/auto-pci-cell-ca
+auto-pci-cell.config /etc/config/auto-pci-cell-ca
+auto-pci-cell.rpcd /usr/libexec/rpcd/auto-pci-cell-ca
+auto-pci-cell.js /www/luci-static/resources/view/auto-pci-cell-ca.js
+menu.json /usr/share/luci/menu.d/luci-app-auto-pci-cell-ca.json
+acl.json /usr/share/rpcd/acl.d/luci-app-auto-pci-cell-ca.json
+EOF
+while read -r source dest; do
+	cmp "files/$source" "$box/data$dest"
+	grep -Fq "./files/$source \$(1)$dest" Makefile || fail "missing APK path $dest"
+done < "$box/paths"
+[ "$(find "$box/data" -type f | wc -l)" -eq 7 ] || fail 'unexpected IPK files'
+[ "$(grep -c '^[[:space:]]*\$(INSTALL_.* ./files/' Makefile)" -eq 7 ] || fail 'unexpected APK files'
+
+# The init service, daemon and RPC plugin must agree about the running app.
+(
+	. "$box/data/etc/init.d/auto-pci-cell-ca"
+	procd_open_instance() { :; }
+	procd_close_instance() { :; }
+	procd_set_param() { echo "$*"; }
+	procd_add_reload_trigger() { echo "reload $*"; }
+	start_service
+	service_triggers
+) > "$box/params"
+grep -qx 'command /usr/sbin/auto-pci-ca' "$box/params"
+grep -qx 'file /etc/config/auto-pci-cell-ca' "$box/params"
+grep -qx 'reload auto-pci-cell-ca' "$box/params"
+(
+	unset APC_DATA APC_RUN APC_PEER_ORIG
+	sed '/^case "\$1" in$/,$d' "$box/data/usr/sbin/auto-pci-ca" > "$box/daemon"
+	. "$box/daemon"
+	[ "$NAME" = auto-pci-cell-ca ]
+	[ "$HISTORY" = /var/run/auto-pci-cell-ca/history ]
+	[ "$ORIG" = /etc/auto-pci-cell-ca/original ]
+	[ "$PEER_ORIG" = /etc/auto-pci-cell/original ]
+	[ "$PEER_INIT" = /etc/init.d/auto-pci-cell ]
+	sed -e '/^\. .*jshn.sh/d' -e '/^case "\$1" in$/,$d' "$box/data/usr/libexec/rpcd/auto-pci-cell-ca" > "$box/rpcd"
+	unset RUN ORIG HISTORY PEER_ORIG PEER_INIT
+	. "$box/rpcd"
+	[ "$HISTORY" = /var/run/auto-pci-cell-ca/history ]
+	[ "$ORIG" = /etc/auto-pci-cell-ca/original ]
+	[ "$PEER_ORIG" = /etc/auto-pci-cell/original ]
+	[ "$PEER_INIT" = /etc/init.d/auto-pci-cell ]
+	grep -q 'pidof auto-pci-ca ' "$box/rpcd"
+)
+
+# Simulate Auto Pci Cell taking control while a QModem command waits for the port.
+for program in daemon rpcd; do
+	sed "s|/var/lock|$box/locks|g" "$box/$program" > "$box/queued"
+	(
+		. "$box/queued"
+		PEER_INIT="$box/daemon" PEER_ORIG="$box/saved-lock"
+		qm_port() { echo /dev/test; }
+		uci() { echo 0; }
+		flock() { [ "$busy" = 0 ] || touch "$PEER_ORIG"; }
+		tom_modem() { echo sent; }
+		sms_tool_q() { echo sent; }
+		busy=0
+		[ "$(qm_at AT 5)" = sent ]
+		busy=1
+		if qm_at AT 5; then exit 1; fi
+		test -f "$PEER_ORIG"
+		rm "$PEER_ORIG"
+	)
+done
+
+sed -n '/^define Package\/auto-pci-cell-ca\/postinst$/,/^endef$/ {
+	/^define /d
+	/^endef$/d
+	s/\$\$/\$/g
+	p
+}' Makefile > "$box/apk-postinst"
+cmp "$box/apk-postinst" "$box/postinst"
+grep -qx '[[:space:]]*/etc/init.d/auto-pci-cell-ca enable' "$box/postinst" || fail 'did not enable CA service'
+grep -qx '[[:space:]]*/etc/init.d/auto-pci-cell-ca restart' "$box/postinst" || fail 'did not restart CA service'
+sed -n '/^define Package\/auto-pci-cell-ca\/prerm$/,/^endef$/ {
 	/^define /d
 	/^endef$/d
 	s/\$\$/\$/g
 	p
 }' Makefile > "$box/apk"
+if grep -Eq 'auto-pci-cell([^a-zA-Z0-9_-]|$)' "$box/postinst" "$box/prerm" "$box/apk"; then
+	echo 'FAIL hooks reference the original app' >&2
+	exit 1
+fi
 cat > "$box/tools/service" <<'EOF'
 #!/bin/sh
 echo "$1" >> "$actions"
@@ -80,7 +183,7 @@ EOF
 chmod +x "$box/tools/service"
 export actions="$box/actions" PKG_UPGRADE=0 IPKG_INSTROOT= release_rc=1
 for hook in apk prerm; do
-	sed "s|/etc/init.d/auto-pci-cell|$box/tools/service|g; s|/usr/sbin/auto-pci-cell|$box/tools/service|g" \
+	sed "s|/etc/init.d/auto-pci-cell-ca|$box/tools/service|g; s|/usr/sbin/auto-pci-ca|$box/tools/service|g" \
 		"$box/$hook" > "$box/hook"
 	: > "$actions"
 	IPKG_INSTROOT="$box/offline" sh "$box/hook" remove

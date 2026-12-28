@@ -1,10 +1,12 @@
 #!/bin/sh
 # Run from the project root. Exercise the daemon with a simulated modem and clock.
 dir=$(mktemp -d) || exit 1
-trap 'rm -f "$dir/defs" "$dir/phone" "$dir/status" "$dir/history" "$dir/original" "$dir/wanted" "$dir"/peak-*; rmdir "$dir"' EXIT
+trap 'rm -f "$dir/defs" "$dir/phone" "$dir/status" "$dir/history" "$dir/original" "$dir/peer" "$dir/wanted" "$dir"/peak-*; rmdir "$dir"' EXIT
 sed '/^case "\$1" in$/,$d' files/auto-pci-cell > "$dir/defs" || exit 1
 APC_RUN="$dir" APC_DATA="$dir" APC_FXS_STATE="$dir/phone" APC_RJ11_STATE="$dir/none"
+APC_PEER_ORIG="$dir/peer"
 . "$dir/defs"
+PEER_INIT="$dir/defs"
 
 now() { NOW=$clock; }
 sleep() { clock=$((clock + $1)); }
@@ -12,9 +14,14 @@ sync() { :; }
 log() { :; }
 ps() { :; }
 pidof() { [ "$1" = fxsd ]; }
-uci() { return 1; }
+uci() {
+	case "$3" in
+	pcilock.cfg.enabled) echo "$paused" ;;
+	auto-pci-cell.main.enabled) echo "${peer:-0}" ;;
+	*) return 1 ;;
+	esac
+}
 fix_data() { return "$data_rc"; }
-other_lock_on() { [ "$paused" = 1 ]; }
 at() {
 	AT_OUT=
 	case "$1" in
@@ -238,6 +245,54 @@ firmware_pause() {
 	main
 }
 
+peer_pause() {
+	# Viewing either CA mode must not discover or poll a port in use.
+	echo "$clock" > "$WANTED"
+	load_config() { ENABLED=$mode; PORT=; }
+	find_port() { exit 1; }
+	at() { exit 1; }
+	sleep() {
+		expect "$(grep '^state=' "$STATUS")" state=peer_lock
+		expect "$(grep '^ca_state=' "$STATUS")" ca_state=waiting
+		expect "$STARTED/$TARGET/$PENDING/$ROLLBACK" 0/0/0/
+		exit 0
+	}
+	STARTED=1 TARGET=1 PENDING=1 ROLLBACK=0
+	peer=1
+	for mode in 0 1; do
+		( main ) || return 1
+	done
+	peer=0
+	echo '1,525,55' > "$APC_PEER_ORIG"
+	( main ) || return 1
+	expect "$(cat "$APC_PEER_ORIG")" '1,525,55'
+}
+
+peer_handoff() {
+	peer=1
+	if take_over || set_lock 0 || [ -f "$ORIG" ]; then return 1; fi
+	echo 0 > "$ORIG"
+	load_config() { OFF_ACTION=restore; }
+	find_port() { exit 1; }
+	if release 2>/dev/null; then return 1; fi
+	# The original app may still be restoring after its switch is off.
+	peer=0
+	echo '1,525,55' > "$APC_PEER_ORIG"
+	if turn_off || write_lock 0; then return 1; fi
+	expect "$writes/$(cat "$ORIG")/$(cat "$APC_PEER_ORIG")" '0/0/1,525,55'
+	rm -f "$APC_PEER_ORIG"
+	turn_off || return 1
+	expect "$writes/$lock" 1/0
+	[ ! -f "$ORIG" ]
+}
+
+peer_removed() {
+	peer=1 PEER_INIT="$dir/missing"
+	if peer_lock_on; then return 1; fi
+	echo 0 > "$APC_PEER_ORIG"
+	peer_lock_on
+}
+
 single_failure() {
 	startup_target
 	S_ST=lte S_PCI=55 S_EAR=525 S_RSRP=-70
@@ -384,7 +439,7 @@ ca_watched_only() {
 
 ca_settings() {
 	uci() {
-		[ "$3" = auto-pci-cell.main.ca_target ] || return 1
+		[ "$3" = auto-pci-cell-ca.main.ca_target ] || return 1
 		echo "$choice"
 	}
 	for choice in 0 2 3 4; do
@@ -497,10 +552,10 @@ failed=0
 for test in backup_failure fallback retry_rollback existing_backup empty_list empty_reply delayed_data \
 	pause_during_switch cancel_stale_move \
 	foreign_lock manual_unlock no_backup_release invalid_backup \
-	call_states phone_grace switch_history disabled firmware_pause single_failure schedules \
+	call_states phone_grace switch_history disabled firmware_pause peer_pause peer_handoff peer_removed single_failure schedules \
 	neighbour_expiry canonical_cells ca_active ca_idle ca_errors ca_main_loop ca_watched_only \
 	ca_settings ca_target_preference ca_probe_and_loss ca_ranking; do
-	rm -f "$ORIG" "$FXS_STATE" "$HISTORY" "$STATUS" "$WANTED" "$dir"/peak-*
+	rm -f "$ORIG" "$APC_PEER_ORIG" "$FXS_STATE" "$HISTORY" "$STATUS" "$WANTED" "$dir"/peak-*
 	if ( "$test" ); then
 		echo "ok $test"
 	else

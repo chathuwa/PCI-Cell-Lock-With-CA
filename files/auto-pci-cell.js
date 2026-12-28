@@ -6,48 +6,49 @@
 'require ui';
 'require uci';
 
-var callStatus = rpc.declare({ object: 'auto-pci-cell', method: 'status', expect: {} });
-var callPorts = rpc.declare({ object: 'auto-pci-cell', method: 'ports', expect: { ports: [] } });
-var callTest = rpc.declare({ object: 'auto-pci-cell', method: 'test_port', params: [ 'port' ], expect: {} });
-var callClear = rpc.declare({ object: 'auto-pci-cell', method: 'clear_history', expect: {} });
+var PKG = 'auto-pci-cell-ca';
+var callStatus = rpc.declare({ object: PKG, method: 'status', expect: {} });
+var callPorts = rpc.declare({ object: PKG, method: 'ports', expect: { ports: [] } });
+var callTest = rpc.declare({ object: PKG, method: 'test_port', params: [ 'port' ], expect: {} });
+var callClear = rpc.declare({ object: PKG, method: 'clear_history', expect: {} });
 
 var REPO = 'https://github.com/chathuwa/PCI-Cell-Lock-With-CA';
 
 var CSS = '\
-.apc { --apc-ok:#16a34a; --apc-warn:#d97706; --apc-bad:#dc2626; --apc-info:#2563eb; --apc-line:rgba(127,127,127,.28); --apc-soft:rgba(127,127,127,.08); margin-bottom:1.5em; min-width:0; container:apc / inline-size; }\
-.apc-head, .apc-title.apc-ca { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-start; gap:.625em 1em; line-height:1.4; margin-bottom:1em; }\
-.apc-head h2 { margin:0; padding:0; border:0; font-size:1.4em; line-height:1.3; }\
-.apc-head > *, .apc-ca > * { min-width:0; max-width:100%; white-space:normal; overflow-wrap:anywhere; }\
-.apc-badges { display:flex; flex:0 0 auto; flex-wrap:wrap; align-items:center; gap:.5em; }\
-.apc-badges .apc-pill { flex:0 0 auto; box-sizing:border-box; max-width:100%; white-space:normal; line-height:1.45; text-align:center; }\
-.apc-time { margin-left:auto; opacity:.65; font-size:.85em; }\
-.apc-pill { display:inline-block; padding:.2em .7em; border-radius:999px; font-size:.82em; font-weight:600; color:#fff; background:#6b7280; white-space:nowrap; }\
-.apc-pill.ok { background:var(--apc-ok); } .apc-pill.warn { background:var(--apc-warn); } .apc-pill.bad { background:var(--apc-bad); } .apc-pill.info { background:var(--apc-info); }\
-.apc-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:.75em; margin-bottom:1em; }\
-.apc-card { border:1px solid var(--apc-line); border-radius:10px; background:var(--apc-soft); padding:.9em 1em; min-width:0; overflow-wrap:anywhere; }\
-.apc-card h4 { margin:0 0 .5em; padding:0; border:0; background:none; font-size:.78em; font-weight:600; text-transform:uppercase; letter-spacing:.05em; opacity:.7; }\
-.apc-big { font-size:1.45em; font-weight:700; line-height:1.25; font-variant-numeric:tabular-nums; }\
-.apc-sub { margin-top:.3em; font-size:.88em; opacity:.8; font-variant-numeric:tabular-nums; }\
-.apc-scroll { overflow-x:auto; border:1px solid var(--apc-line); border-radius:10px; margin-bottom:1em; }\
-.apc table { width:100%; border-collapse:collapse; margin:0; }\
-.apc th, .apc td { padding:.5em .75em; text-align:left; border-top:1px solid var(--apc-line); white-space:nowrap; }\
-.apc tr:first-child th { border-top:0; }\
-.apc th { font-size:.78em; text-transform:uppercase; letter-spacing:.04em; opacity:.7; }\
-.apc tr.now td { font-weight:600; background:rgba(37,99,235,.1); }\
-.apc-title { display:flex; align-items:center; justify-content:space-between; font-size:1em; font-weight:600; margin:1em 0 .5em; }\
-.apc-ca-total { margin-left:auto; font-variant-numeric:tabular-nums; }\
-@container apc (max-width:50em) { .apc-badges { flex-basis:100%; order:1; } }\
-@container apc (max-width:30em) { .apc-time, .apc-ca-total { flex-basis:100%; order:2; margin-left:0; } }\
-.apc-foot { text-align:center; font-size:.85em; opacity:.7; margin:1.5em 0 .5em; }\
-.apc-move { padding:0 .6em !important; min-width:0 !important; }\
-.apc-empty { padding:.9em 1em; opacity:.7; }\
-.apc-warn { border:1px solid var(--apc-warn); border-radius:10px; padding:.7em 1em; margin:0 0 1em; }\
-.apc-note { font-size:.9em; opacity:.8; margin:0 0 1em; }\
+.apcca { --apcca-ok:#16a34a; --apcca-warn:#d97706; --apcca-bad:#dc2626; --apcca-info:#2563eb; --apcca-line:rgba(127,127,127,.28); --apcca-soft:rgba(127,127,127,.08); margin-bottom:1.5em; min-width:0; container:apcca / inline-size; }\
+.apcca-head, .apcca-title.apcca-ca { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-start; gap:.625em 1em; line-height:1.4; margin-bottom:1em; }\
+.apcca-head h2 { margin:0; padding:0; border:0; font-size:1.4em; line-height:1.3; }\
+.apcca-head > *, .apcca-ca > * { min-width:0; max-width:100%; white-space:normal; overflow-wrap:anywhere; }\
+.apcca-badges { display:flex; flex:0 0 auto; flex-wrap:wrap; align-items:center; gap:.5em; }\
+.apcca-badges .apcca-pill { flex:0 0 auto; box-sizing:border-box; max-width:100%; white-space:normal; line-height:1.45; text-align:center; }\
+.apcca-time { margin-left:auto; opacity:.65; font-size:.85em; }\
+.apcca-pill { display:inline-block; padding:.2em .7em; border-radius:999px; font-size:.82em; font-weight:600; color:#fff; background:#6b7280; white-space:nowrap; }\
+.apcca-pill.ok { background:var(--apcca-ok); } .apcca-pill.warn { background:var(--apcca-warn); } .apcca-pill.bad { background:var(--apcca-bad); } .apcca-pill.info { background:var(--apcca-info); }\
+.apcca-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr)); gap:.75em; margin-bottom:1em; }\
+.apcca-card { border:1px solid var(--apcca-line); border-radius:10px; background:var(--apcca-soft); padding:.9em 1em; min-width:0; overflow-wrap:anywhere; }\
+.apcca-card h4 { margin:0 0 .5em; padding:0; border:0; background:none; font-size:.78em; font-weight:600; text-transform:uppercase; letter-spacing:.05em; opacity:.7; }\
+.apcca-big { font-size:1.45em; font-weight:700; line-height:1.25; font-variant-numeric:tabular-nums; }\
+.apcca-sub { margin-top:.3em; font-size:.88em; opacity:.8; font-variant-numeric:tabular-nums; }\
+.apcca-scroll { overflow-x:auto; border:1px solid var(--apcca-line); border-radius:10px; margin-bottom:1em; }\
+.apcca table { width:100%; border-collapse:collapse; margin:0; }\
+.apcca th, .apcca td { padding:.5em .75em; text-align:left; border-top:1px solid var(--apcca-line); white-space:nowrap; }\
+.apcca tr:first-child th { border-top:0; }\
+.apcca th { font-size:.78em; text-transform:uppercase; letter-spacing:.04em; opacity:.7; }\
+.apcca tr.now td { font-weight:600; background:rgba(37,99,235,.1); }\
+.apcca-title { display:flex; align-items:center; justify-content:space-between; font-size:1em; font-weight:600; margin:1em 0 .5em; }\
+.apcca-ca-total { margin-left:auto; font-variant-numeric:tabular-nums; }\
+@container apcca (max-width:50em) { .apcca-badges { flex-basis:100%; order:1; } }\
+@container apcca (max-width:30em) { .apcca-time, .apcca-ca-total { flex-basis:100%; order:2; margin-left:0; } }\
+.apcca-foot { text-align:center; font-size:.85em; opacity:.7; margin:1.5em 0 .5em; }\
+.apcca-move { padding:0 .6em !important; min-width:0 !important; }\
+.apcca-empty { padding:.9em 1em; opacity:.7; }\
+.apcca-warn { border:1px solid var(--apcca-warn); border-radius:10px; padding:.7em 1em; margin:0 0 1em; }\
+.apcca-note { font-size:.9em; opacity:.8; margin:0 0 1em; }\
 ';
 
-var PHONE_CSS = '@keyframes apc-amber-pulse{0%,100%{opacity:1;transform:scale(1);box-shadow:0 0 0 0 rgba(234,179,8,0.55)}50%{opacity:0.35;transform:scale(0.86);box-shadow:0 0 0 4px rgba(234,179,8,0)}}@keyframes apc-rj11-rock{0%,100%{transform:rotate(0deg)}15%{transform:rotate(-3.4deg)}30%{transform:rotate(3.4deg)}45%{transform:rotate(-2.8deg)}60%{transform:rotate(2.8deg)}75%{transform:rotate(-1.5deg)}}@keyframes apc-rj11-wave-in{0%,100%{opacity:0.18}35%,65%{opacity:1}}@keyframes apc-rj11-wave-out{0%,20%,100%{opacity:0.1}55%,80%{opacity:0.95}}@keyframes apc-rj11-key-blink{0%,100%{fill:#8e96a0;r:3.3px}50%{fill:#eab308;r:4.1px}}.apc-rj11-widget{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;min-width:118px;user-select:none}.apc-rj11-svg{width:90px;height:62px;overflow:visible;display:block}.apc-rj11-phone{transform-origin:90px 85px}.apc-rj11-base{fill:#393e46;stroke:#8e96a0;stroke-width:2.6;stroke-linejoin:round}.apc-rj11-plunger{fill:#8e96a0;transition:transform 0.22s ease}.apc-rj11-key{fill:#8e96a0;transition:fill 0.15s ease}.apc-rj11-cord{fill:none;stroke:#8e96a0;stroke-width:2.6;stroke-dasharray:4 4.5;stroke-linecap:round}.apc-rj11-handset{transform-origin:90px 34px;transition:transform 0.24s cubic-bezier(0.34,1.56,0.64,1)}.apc-rj11-handset-path{fill:#57606a;stroke:#9ca3af;stroke-width:2.6;stroke-linejoin:round;transition:fill 0.2s ease,stroke 0.2s ease}.apc-rj11-wave{fill:none;stroke:#c58e11;stroke-width:3;stroke-linecap:round;opacity:0;transition:opacity 0.18s ease}.apc-rj11-widget.st-dialtone .apc-rj11-handset,.apc-rj11-widget.st-dialing .apc-rj11-handset,.apc-rj11-widget.st-calling .apc-rj11-handset,.apc-rj11-widget.st-connected .apc-rj11-handset{transform:translate(-3px,-11px) rotate(-11deg)}.apc-rj11-widget.st-dialtone .apc-rj11-handset-path,.apc-rj11-widget.st-dialing .apc-rj11-handset-path,.apc-rj11-widget.st-calling .apc-rj11-handset-path,.apc-rj11-widget.st-connected .apc-rj11-handset-path{fill:#c58e11;stroke:#cbd5e1}.apc-rj11-widget.st-dialtone .apc-rj11-plunger,.apc-rj11-widget.st-dialing .apc-rj11-plunger,.apc-rj11-widget.st-calling .apc-rj11-plunger,.apc-rj11-widget.st-connected .apc-rj11-plunger{transform:translateY(-2.5px)}.apc-rj11-widget.st-dialing .apc-rj11-key.k1{animation:apc-rj11-key-blink 1.2s infinite 0.0s}.apc-rj11-widget.st-dialing .apc-rj11-key.k5{animation:apc-rj11-key-blink 1.2s infinite 0.25s}.apc-rj11-widget.st-dialing .apc-rj11-key.k9{animation:apc-rj11-key-blink 1.2s infinite 0.5s}.apc-rj11-widget.st-dialing .apc-rj11-key.k3{animation:apc-rj11-key-blink 1.2s infinite 0.75s}.apc-rj11-widget.st-dialing .apc-rj11-key.k7{animation:apc-rj11-key-blink 1.2s infinite 1.0s}.apc-rj11-widget.st-ringing .apc-rj11-phone{animation:apc-rj11-rock 0.55s infinite ease-in-out}.apc-rj11-widget.st-ringing .apc-rj11-wave.w-inner{animation:apc-rj11-wave-in 0.9s infinite ease-in-out}.apc-rj11-widget.st-ringing .apc-rj11-wave.w-outer{animation:apc-rj11-wave-out 0.9s infinite ease-in-out}.apc-rj11-pill{margin-top:4px;display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;background:rgba(127,127,127,0.12);border:1px solid rgba(127,127,127,0.24);font-size:0.74em;font-weight:600;line-height:1.32;white-space:nowrap}.apc-rj11-dot{width:6.5px;height:6.5px;border-radius:50%;background:#22c55e;flex-shrink:0}.apc-rj11-widget.st-off .apc-rj11-dot{background:#6b7280}.apc-rj11-widget.st-dialtone .apc-rj11-dot,.apc-rj11-widget.st-dialing .apc-rj11-dot,.apc-rj11-widget.st-calling .apc-rj11-dot,.apc-rj11-widget.st-ringing .apc-rj11-dot,.apc-rj11-widget.st-connected .apc-rj11-dot{background:#eab308;animation:apc-amber-pulse 1.15s infinite ease-in-out}.apc-rj11-peer{margin-top:2px;font-size:0.73em;font-weight:600;font-variant-numeric:tabular-nums;font-family:monospace;opacity:0.86;line-height:1.2;max-width:124px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
-	'.apc-card-phone { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }' +
-	'.apc-card-phone > div:first-child { min-width:0; flex:1 1 6em; }';
+var PHONE_CSS = '@keyframes apcca-amber-pulse{0%,100%{opacity:1;transform:scale(1);box-shadow:0 0 0 0 rgba(234,179,8,0.55)}50%{opacity:0.35;transform:scale(0.86);box-shadow:0 0 0 4px rgba(234,179,8,0)}}@keyframes apcca-rj11-rock{0%,100%{transform:rotate(0deg)}15%{transform:rotate(-3.4deg)}30%{transform:rotate(3.4deg)}45%{transform:rotate(-2.8deg)}60%{transform:rotate(2.8deg)}75%{transform:rotate(-1.5deg)}}@keyframes apcca-rj11-wave-in{0%,100%{opacity:0.18}35%,65%{opacity:1}}@keyframes apcca-rj11-wave-out{0%,20%,100%{opacity:0.1}55%,80%{opacity:0.95}}@keyframes apcca-rj11-key-blink{0%,100%{fill:#8e96a0;r:3.3px}50%{fill:#eab308;r:4.1px}}.apcca-rj11-widget{flex:0 0 auto;display:flex;flex-direction:column;align-items:center;justify-content:center;min-width:118px;user-select:none}.apcca-rj11-svg{width:90px;height:62px;overflow:visible;display:block}.apcca-rj11-phone{transform-origin:90px 85px}.apcca-rj11-base{fill:#393e46;stroke:#8e96a0;stroke-width:2.6;stroke-linejoin:round}.apcca-rj11-plunger{fill:#8e96a0;transition:transform 0.22s ease}.apcca-rj11-key{fill:#8e96a0;transition:fill 0.15s ease}.apcca-rj11-cord{fill:none;stroke:#8e96a0;stroke-width:2.6;stroke-dasharray:4 4.5;stroke-linecap:round}.apcca-rj11-handset{transform-origin:90px 34px;transition:transform 0.24s cubic-bezier(0.34,1.56,0.64,1)}.apcca-rj11-handset-path{fill:#57606a;stroke:#9ca3af;stroke-width:2.6;stroke-linejoin:round;transition:fill 0.2s ease,stroke 0.2s ease}.apcca-rj11-wave{fill:none;stroke:#c58e11;stroke-width:3;stroke-linecap:round;opacity:0;transition:opacity 0.18s ease}.apcca-rj11-widget.st-dialtone .apcca-rj11-handset,.apcca-rj11-widget.st-dialing .apcca-rj11-handset,.apcca-rj11-widget.st-calling .apcca-rj11-handset,.apcca-rj11-widget.st-connected .apcca-rj11-handset{transform:translate(-3px,-11px) rotate(-11deg)}.apcca-rj11-widget.st-dialtone .apcca-rj11-handset-path,.apcca-rj11-widget.st-dialing .apcca-rj11-handset-path,.apcca-rj11-widget.st-calling .apcca-rj11-handset-path,.apcca-rj11-widget.st-connected .apcca-rj11-handset-path{fill:#c58e11;stroke:#cbd5e1}.apcca-rj11-widget.st-dialtone .apcca-rj11-plunger,.apcca-rj11-widget.st-dialing .apcca-rj11-plunger,.apcca-rj11-widget.st-calling .apcca-rj11-plunger,.apcca-rj11-widget.st-connected .apcca-rj11-plunger{transform:translateY(-2.5px)}.apcca-rj11-widget.st-dialing .apcca-rj11-key.k1{animation:apcca-rj11-key-blink 1.2s infinite 0.0s}.apcca-rj11-widget.st-dialing .apcca-rj11-key.k5{animation:apcca-rj11-key-blink 1.2s infinite 0.25s}.apcca-rj11-widget.st-dialing .apcca-rj11-key.k9{animation:apcca-rj11-key-blink 1.2s infinite 0.5s}.apcca-rj11-widget.st-dialing .apcca-rj11-key.k3{animation:apcca-rj11-key-blink 1.2s infinite 0.75s}.apcca-rj11-widget.st-dialing .apcca-rj11-key.k7{animation:apcca-rj11-key-blink 1.2s infinite 1.0s}.apcca-rj11-widget.st-ringing .apcca-rj11-phone{animation:apcca-rj11-rock 0.55s infinite ease-in-out}.apcca-rj11-widget.st-ringing .apcca-rj11-wave.w-inner{animation:apcca-rj11-wave-in 0.9s infinite ease-in-out}.apcca-rj11-widget.st-ringing .apcca-rj11-wave.w-outer{animation:apcca-rj11-wave-out 0.9s infinite ease-in-out}.apcca-rj11-pill{margin-top:4px;display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border-radius:999px;background:rgba(127,127,127,0.12);border:1px solid rgba(127,127,127,0.24);font-size:0.74em;font-weight:600;line-height:1.32;white-space:nowrap}.apcca-rj11-dot{width:6.5px;height:6.5px;border-radius:50%;background:#22c55e;flex-shrink:0}.apcca-rj11-widget.st-off .apcca-rj11-dot{background:#6b7280}.apcca-rj11-widget.st-dialtone .apcca-rj11-dot,.apcca-rj11-widget.st-dialing .apcca-rj11-dot,.apcca-rj11-widget.st-calling .apcca-rj11-dot,.apcca-rj11-widget.st-ringing .apcca-rj11-dot,.apcca-rj11-widget.st-connected .apcca-rj11-dot{background:#eab308;animation:apcca-amber-pulse 1.15s infinite ease-in-out}.apcca-rj11-peer{margin-top:2px;font-size:0.73em;font-weight:600;font-variant-numeric:tabular-nums;font-family:monospace;opacity:0.86;line-height:1.2;max-width:124px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
+	'.apcca-card-phone { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }' +
+	'.apcca-card-phone > div:first-child { min-width:0; flex:1 1 6em; }';
 
 var CORD_ONHOOK = 'M 42 50 C 20 66, 20 94, 37 108';
 var CORD_OFFHOOK = 'M 38 36 C 17 58, 19 92, 37 108';
@@ -71,32 +72,32 @@ function phoneBadge(phone) {
 
 	[ 68, 79, 90, 101 ].forEach(function(y) {
 		[ 76, 90, 104 ].forEach(function(x) {
-			keys.push('<circle class="apc-rj11-key k' + (k++) + '" cx="' + x + '" cy="' + y + '" r="3.3"/>');
+			keys.push('<circle class="apcca-rj11-key k' + (k++) + '" cx="' + x + '" cy="' + y + '" r="3.3"/>');
 		});
 	});
 	cord = /st-(dialtone|dialing|calling|connected)/.test(look[1]) ? CORD_OFFHOOK : CORD_ONHOOK;
 
 	svg = E('div', {});
-	svg.innerHTML = '<svg class="apc-rj11-svg" viewBox="0 0 180 124" aria-hidden="true">' +
-		'<path class="apc-rj11-wave w-inner" d="M 25 46 A 20 20 0 0 1 28 19"/>' +
-		'<path class="apc-rj11-wave w-outer" d="M 17 50 A 28 28 0 0 1 21 12"/>' +
-		'<path class="apc-rj11-wave w-inner" d="M 155 46 A 20 20 0 0 0 152 19"/>' +
-		'<path class="apc-rj11-wave w-outer" d="M 163 50 A 28 28 0 0 0 159 12"/>' +
-		'<g class="apc-rj11-phone">' +
-		'<path class="apc-rj11-cord" d="' + cord + '"/>' +
-		'<rect class="apc-rj11-plunger" x="48" y="45" width="11" height="7" rx="2"/>' +
-		'<rect class="apc-rj11-plunger" x="121" y="45" width="11" height="7" rx="2"/>' +
-		'<path class="apc-rj11-base" d="M 57 50 L 123 50 C 133 50, 139 55, 141 64 L 150 107 C 151 113, 147 117, 140 117 L 40 117 C 33 117, 29 113, 30 107 L 39 64 C 41 55, 47 50, 57 50 Z"/>' +
+	svg.innerHTML = '<svg class="apcca-rj11-svg" viewBox="0 0 180 124" aria-hidden="true">' +
+		'<path class="apcca-rj11-wave w-inner" d="M 25 46 A 20 20 0 0 1 28 19"/>' +
+		'<path class="apcca-rj11-wave w-outer" d="M 17 50 A 28 28 0 0 1 21 12"/>' +
+		'<path class="apcca-rj11-wave w-inner" d="M 155 46 A 20 20 0 0 0 152 19"/>' +
+		'<path class="apcca-rj11-wave w-outer" d="M 163 50 A 28 28 0 0 0 159 12"/>' +
+		'<g class="apcca-rj11-phone">' +
+		'<path class="apcca-rj11-cord" d="' + cord + '"/>' +
+		'<rect class="apcca-rj11-plunger" x="48" y="45" width="11" height="7" rx="2"/>' +
+		'<rect class="apcca-rj11-plunger" x="121" y="45" width="11" height="7" rx="2"/>' +
+		'<path class="apcca-rj11-base" d="M 57 50 L 123 50 C 133 50, 139 55, 141 64 L 150 107 C 151 113, 147 117, 140 117 L 40 117 C 33 117, 29 113, 30 107 L 39 64 C 41 55, 47 50, 57 50 Z"/>' +
 		keys.join('') +
-		'<g class="apc-rj11-handset">' +
-		'<path class="apc-rj11-handset-path" d="M 34 34 C 34 22, 43 18, 58 18 L 122 18 C 137 18, 146 22, 146 34 L 146 43 C 146 47, 142 49, 135 49 L 119 49 C 113 49, 111 46, 111 40 L 111 33 L 69 33 L 69 40 C 69 46, 67 49, 61 49 L 45 49 C 38 49, 34 47, 34 43 Z"/>' +
+		'<g class="apcca-rj11-handset">' +
+		'<path class="apcca-rj11-handset-path" d="M 34 34 C 34 22, 43 18, 58 18 L 122 18 C 137 18, 146 22, 146 34 L 146 43 C 146 47, 142 49, 135 49 L 119 49 C 113 49, 111 46, 111 40 L 111 33 L 69 33 L 69 40 C 69 46, 67 49, 61 49 L 45 49 C 38 49, 34 47, 34 43 Z"/>' +
 		'</g>' +
 		'</g>' +
 		'</svg>';
 
-	return E('div', { 'class': 'apc-rj11-widget ' + look[1] }, [
+	return E('div', { 'class': 'apcca-rj11-widget ' + look[1] }, [
 		svg.firstChild,
-		E('div', { 'class': 'apc-rj11-pill' }, [ E('span', { 'class': 'apc-rj11-dot' }), E('span', {}, look[2]) ])
+		E('div', { 'class': 'apcca-rj11-pill' }, [ E('span', { 'class': 'apcca-rj11-dot' }), E('span', {}, look[2]) ])
 	]);
 }
 
@@ -108,6 +109,7 @@ var STATES = {
 	no_cells: [ _('No cells set'), 'warn' ],
 	no_list: [ _('No list active'), 'warn' ],
 	other_lock: [ _('Paused, firmware PCI lock is on'), 'warn' ],
+	peer_lock: [ _('CA locking paused'), 'warn' ],
 	unlisted_lock: [ _('Existing lock is outside the active list'), 'warn' ],
 	lock_unknown: [ _('Cannot verify the 4G lock'), 'warn' ],
 	other_radio: [ _('5G standalone, waiting for 4G'), 'info' ],
@@ -166,19 +168,19 @@ var PROTECT = {
 };
 
 function pill(label, kind) {
-	return E('span', { 'class': 'apc-pill ' + (kind || '') }, label);
+	return E('span', { 'class': 'apcca-pill ' + (kind || '') }, label);
 }
 
 function card(title, big, sub) {
-	return E('div', { 'class': 'apc-card' }, [
+	return E('div', { 'class': 'apcca-card' }, [
 		E('h4', {}, title),
-		E('div', { 'class': 'apc-big' }, big),
-		E('div', { 'class': 'apc-sub' }, sub || ' ')
+		E('div', { 'class': 'apcca-big' }, big),
+		E('div', { 'class': 'apcca-sub' }, sub || ' ')
 	]);
 }
 
 function table(heads, rows, id) {
-	return E('div', { 'class': 'apc-scroll', 'id': id || null }, E('table', {}, [
+	return E('div', { 'class': 'apcca-scroll', 'id': id || null }, E('table', {}, [
 		E('tr', {}, heads.map(function(h) { return E('th', {}, h); }))
 	].concat(rows)));
 }
@@ -186,16 +188,16 @@ function table(heads, rows, id) {
 function renderHead(s) {
 	var st = !s.running ? [ _('Service stopped'), 'bad' ] : (STATES[s.state] || [ s.state || '-', '' ]);
 	var on = s.enabled == '1';
-	var data = s.running && DATA_CHECKS[s.data];
+	var data = s.running && s.state != 'peer_lock' && DATA_CHECKS[s.data];
 
-	return E('div', { 'class': 'apc-head' }, [
+	return E('div', { 'class': 'apcca-head' }, [
 		E('h2', {}, _('Auto Pci Cell with CA')),
-		E('div', { 'class': 'apc-badges' }, [
+		E('div', { 'class': 'apcca-badges' }, [
 			pill(on ? _('ON') : _('OFF'), on ? 'ok' : ''),
 			pill(st[0], st[1]),
 			data ? pill(_('Last check') + ' · ' + data[0], data[1]) : ''
 		]),
-		E('span', { 'class': 'apc-time' }, s.updated ? _('Updated') + ' ' + new Date(s.updated * 1000).toLocaleTimeString() : '')
+		E('span', { 'class': 'apcca-time' }, s.updated ? _('Updated') + ' ' + new Date(s.updated * 1000).toLocaleTimeString() : '')
 	]);
 }
 
@@ -207,14 +209,14 @@ function renderCards(s) {
 	var pending = +s.pending;
 	var phone = s.phone == 'none' || !s.phone ? _('Not installed or off') : s.phone;
 
-	return E('div', { 'class': 'apc-grid' }, [
+	return E('div', { 'class': 'apcca-grid' }, [
 		card(_('Current cell (PCI / EARFCN)'), cell, isLte ? (s.list && s.list != 'main' && s.list != 'none' ? (s.list_name || _('Timed list')) + ', ' : '') + (prio > 0 ? _('Priority') + ' ' + prio : _('Not on the list')) + (s.band ? ', ' + _('band') + ' ' + s.band : '') : ''),
 		card(_('Signal'), isLte && s.rsrp ? s.rsrp + ' dBm' : '-', isLte ? 'RSRQ ' + s.rsrq + ' dB, SINR ' + s.sinr + ' dB, RSSI ' + s.rssi + ' dBm' : ''),
-		E('div', { 'class': 'apc-card apc-card-phone' }, [
+		E('div', { 'class': 'apcca-card apcca-card-phone' }, [
 			E('div', {}, [
 				E('h4', {}, _('Switching')),
-				E('div', { 'class': 'apc-big' }, protect ? _('Paused') : _('Allowed')),
-				E('div', { 'class': 'apc-sub' }, protect ? protect : (pending > 0 ? _('Waiting to go to priority') + ' ' + pending : _('Phone') + ': ' + phone))
+				E('div', { 'class': 'apcca-big' }, protect ? _('Paused') : _('Allowed')),
+				E('div', { 'class': 'apcca-sub' }, protect ? protect : (pending > 0 ? _('Waiting to go to priority') + ' ' + pending : _('Phone') + ': ' + phone))
 			]),
 			phoneBadge(s.phone)
 		]),
@@ -277,13 +279,13 @@ function renderCA(s) {
 	});
 
 	return E('div', {}, [
-		E('div', { 'class': 'apc-title apc-ca' }, [
+		E('div', { 'class': 'apcca-title apcca-ca' }, [
 			E('span', {}, _('Carrier aggregation (LTE)')),
-			E('div', { 'class': 'apc-badges' }, [
+			E('div', { 'class': 'apcca-badges' }, [
 				pill(label, kind),
 				renderCATarget(s, count)
 			]),
-			rows.length ? E('span', { 'class': 'apc-ca-total' }, _('Total active bandwidth') + ' ' + (s.ca_bandwidth ? s.ca_bandwidth + ' MHz' : '-')) : ''
+			rows.length ? E('span', { 'class': 'apcca-ca-total' }, _('Total active bandwidth') + ' ' + (s.ca_bandwidth ? s.ca_bandwidth + ' MHz' : '-')) : ''
 		]),
 		rows.length ? table([ _('Carrier'), _('Band'), 'PCI', 'EARFCN', _('Bandwidth'), 'RSRP', _('Status') ], rows) : ''
 	]);
@@ -306,7 +308,7 @@ function renderCells(s) {
 	});
 
 	if (!rows.length)
-		return E('div', { 'class': 'apc-scroll' }, E('div', { 'class': 'apc-empty' }, _('No cells yet. Add them below.')));
+		return E('div', { 'class': 'apcca-scroll' }, E('div', { 'class': 'apcca-empty' }, _('No cells yet. Add them below.')));
 	return table(heads, rows);
 }
 
@@ -317,7 +319,7 @@ function cellKey(pci, ear) {
 // Status describes the active list. Nearby additions always go into the
 // main list, including when a different schedule is active.
 function mainList() {
-	var rows = uci.sections('auto-pci-cell', 'cell'), have = {};
+	var rows = uci.sections(PKG, 'cell'), have = {};
 
 	rows.forEach(function(c) { have[cellKey(c.pci, c.earfcn)] = true; });
 	return { have: have, full: rows.length >= 5 };
@@ -331,10 +333,10 @@ function addCell(map, pci, ear) {
 			ui.addNotification(null, E('p', {}, main.full ? _('The main list can hold 5 cells.') : _('This cell is already on the main list.')), 'warning');
 			return;
 		}
-		sid = uci.add('auto-pci-cell', 'cell');
-		uci.set('auto-pci-cell', sid, 'enabled', '1');
-		uci.set('auto-pci-cell', sid, 'pci', pci);
-		uci.set('auto-pci-cell', sid, 'earfcn', ear);
+		sid = uci.add(PKG, 'cell');
+		uci.set(PKG, sid, 'enabled', '1');
+		uci.set(PKG, sid, 'pci', pci);
+		uci.set(PKG, sid, 'earfcn', ear);
 	});
 }
 
@@ -356,7 +358,7 @@ function renderNearby(s, map) {
 	}).sort(function(a, b) { return (+b.rsrp || -999) - (+a.rsrp || -999); });
 
 	if (!cells.length)
-		return E('div', { 'class': 'apc-scroll' }, E('div', { 'class': 'apc-empty' }, _('No cells heard yet. The list fills in within a minute.')));
+		return E('div', { 'class': 'apcca-scroll' }, E('div', { 'class': 'apcca-empty' }, _('No cells heard yet. The list fills in within a minute.')));
 	return table([ 'PCI', 'EARFCN', 'RSRP', '' ], cells.map(function(c) {
 		var on = main.have[cellKey(c.pci, c.ear)];
 
@@ -388,14 +390,14 @@ function renderHistory(s) {
 	});
 
 	if (!rows.length)
-		return E('div', { 'class': 'apc-scroll', 'id': 'apc-hist' }, E('div', { 'class': 'apc-empty' }, _('No switches since the last restart.')));
-	return table([ _('Time'), _('From'), _('To'), _('Reason'), _('Took'), _('Result') ], rows, 'apc-hist');
+		return E('div', { 'class': 'apcca-scroll', 'id': 'apcca-hist' }, E('div', { 'class': 'apcca-empty' }, _('No switches since the last restart.')));
+	return table([ _('Time'), _('From'), _('To'), _('Reason'), _('Took'), _('Result') ], rows, 'apcca-hist');
 }
 
 function clearHistory(ev) {
 	ev.target.disabled = true;
 	return callClear().then(function() {
-		var t = document.getElementById('apc-hist');
+		var t = document.getElementById('apcca-hist');
 		if (t)
 			t.replaceWith(renderHistory({}));
 	}).catch(function(e) {
@@ -406,22 +408,33 @@ function clearHistory(ev) {
 }
 
 function renderAll(s, map) {
-	return [
-		renderHead(s),
-		E('p', { 'class': 'apc-warn', 'style': s.state == 'other_lock' ? '' : 'display:none' }, _('Auto Pci Cell with CA pauses lock changes while the firmware’s PCI lock is on.')),
-		renderCards(s),
-		renderCA(s),
-		E('div', { 'class': 'apc-title' }, _('Cells')),
-		renderCells(s),
-		E('div', { 'class': 'apc-title' }, _('Cells the modem can hear')),
-		E('div', { 'class': 'apc-note' }, _('Adding a cell saves this form. Use Save & Apply to activate the changes.')),
-		renderNearby(s, map),
-		E('div', { 'class': 'apc-title' }, [
+	var content = [ renderHead(s) ];
+	var paused = s.state == 'peer_lock';
+
+	if (paused)
+		content.push(E('p', { 'class': 'apcca-warn' }, _('The original Auto Pci Cell is enabled or restoring its lock. Modem polling and lock changes are paused. Disable the original app under Services → Auto Pci Cell first and wait for it to finish restoring the lock.')));
+	else {
+		if (s.state == 'other_lock')
+			content.push(E('p', { 'class': 'apcca-warn' }, _('Auto Pci Cell with CA pauses lock changes while the firmware’s PCI lock is on.')));
+		content.push(renderCards(s), renderCA(s));
+	}
+
+	content.push(E('div', { 'class': 'apcca-title' }, _('Cells')), renderCells(s));
+	if (!paused)
+		content.push(
+			E('div', { 'class': 'apcca-title' }, _('Cells the modem can hear')),
+			E('div', { 'class': 'apcca-note' }, _('Adding a cell saves this form. Use Save & Apply to activate the changes.')),
+			renderNearby(s, map)
+		);
+
+	content.push(
+		E('div', { 'class': 'apcca-title' }, [
 			E('span', {}, _('Recent switches')),
 			(s.history || []).length ? E('button', { 'class': 'btn cbi-button', 'click': clearHistory }, _('Clear')) : ''
 		]),
 		renderHistory(s)
-	];
+	);
+	return content;
 }
 
 return view.extend({
@@ -429,7 +442,7 @@ return view.extend({
 		return Promise.all([
 			L.resolveDefault(callStatus(), {}),
 			L.resolveDefault(callPorts(), []),
-			uci.load('auto-pci-cell')
+			uci.load(PKG)
 		]);
 	},
 
@@ -438,7 +451,7 @@ return view.extend({
 		var ports = data[1];
 		var m, s, o;
 
-		m = new form.Map('auto-pci-cell', null,
+		m = new form.Map(PKG, null,
 			_('Keeps the modem on your best 4G cell. Only 4G locks are changed, never 5G locks, bands or network mode. Every switch drops the internet for a short time.'));
 
 		s = m.section(form.NamedSection, 'main', 'settings', _('Settings'));
@@ -545,13 +558,13 @@ return view.extend({
 			var list = this.cfgsections(), i = list.indexOf(section_id), self = this;
 			var move = function(d) {
 				return function() {
-					uci.move('auto-pci-cell', section_id, list[i + d], d > 0);
+					uci.move(PKG, section_id, list[i + d], d > 0);
 					return self.map.save(null, true);
 				};
 			};
 
-			div.insertBefore(E('button', { 'class': 'btn cbi-button apc-move', 'title': _('Move up'), 'disabled': i == 0 ? '' : null, 'click': ui.createHandlerFn(this, move(-1)) }, '\u25b2'), div.firstChild);
-			div.insertBefore(E('button', { 'class': 'btn cbi-button apc-move', 'title': _('Move down'), 'disabled': i == list.length - 1 ? '' : null, 'click': ui.createHandlerFn(this, move(1)) }, '\u25bc'), div.children[1]);
+			div.insertBefore(E('button', { 'class': 'btn cbi-button apcca-move', 'title': _('Move up'), 'disabled': i == 0 ? '' : null, 'click': ui.createHandlerFn(this, move(-1)) }, '\u25b2'), div.firstChild);
+			div.insertBefore(E('button', { 'class': 'btn cbi-button apcca-move', 'title': _('Move down'), 'disabled': i == list.length - 1 ? '' : null, 'click': ui.createHandlerFn(this, move(1)) }, '\u25bc'), div.children[1]);
 			return td;
 		};
 		s.handleAdd = function(ev) {
@@ -575,8 +588,8 @@ return view.extend({
 			for (i = 0; i < list.length; i++) {
 				if (list[i] == section_id)
 					continue;
-				a = sec.formvalue(list[i], 'pci') || uci.get('auto-pci-cell', list[i], 'pci');
-				b = sec.formvalue(list[i], 'earfcn') || uci.get('auto-pci-cell', list[i], 'earfcn');
+				a = sec.formvalue(list[i], 'pci') || uci.get(PKG, list[i], 'pci');
+				b = sec.formvalue(list[i], 'earfcn') || uci.get(PKG, list[i], 'earfcn');
 				if (a && b && pci && ear && cellKey(a, b) == cellKey(pci, ear))
 					return _('This cell is already on the list');
 			}
@@ -655,7 +668,7 @@ return view.extend({
 		};
 
 		return m.render().then(function(node) {
-			box = E('div', { 'class': 'apc' }, renderAll(data[0], m));
+			box = E('div', { 'class': 'apcca' }, renderAll(data[0], m));
 			box.dataset.port = data[0].port || '';
 			poll.add(function() {
 				return L.resolveDefault(callStatus(), {}).then(function(st) {
@@ -666,7 +679,7 @@ return view.extend({
 				});
 			}, 5);
 			return E('div', {}, [ E('style', {}, CSS + PHONE_CSS), box, node,
-				E('div', { 'class': 'apc-foot' }, E('a', { 'href': REPO, 'target': '_blank', 'rel': 'noopener' }, _('Auto Pci Cell with CA on GitHub'))) ]);
+				E('div', { 'class': 'apcca-foot' }, E('a', { 'href': REPO, 'target': '_blank', 'rel': 'noopener' }, _('Auto Pci Cell with CA on GitHub'))) ]);
 		});
 	}
 });

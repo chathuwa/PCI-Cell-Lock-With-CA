@@ -4,7 +4,9 @@ cd "$(dirname "$0")/.." || exit 1
 dir=$(mktemp -d) || exit 1
 trap 'rm -f "$dir/defs" "$dir/setopt.sh" "$dir/helper"; rmdir "$dir"' EXIT
 sed '/^case "\$1" in$/,$d' files/auto-pci-cell > "$dir/defs" || exit 1
+APC_PEER_ORIG="$dir/peer"
 . "$dir/defs"
+PEER_INIT="$dir/defs"
 G5_AT=$dir/atcmd.sh
 printf '%s\n' '#!/bin/sh' 'echo "$1" > "${0%/*}/helper"' > "$dir/setopt.sh"
 chmod +x "$dir/setopt.sh"
@@ -21,7 +23,13 @@ clock=1000 blocked=0 interfaces= calls= PORT=test
 now() { NOW=$clock; }
 sleep() { clock=$((clock + $1)); }
 log() { :; }
-other_lock_on() { [ "$blocked" = 1 ]; }
+uci() {
+	case "$3" in
+	pcilock.cfg.enabled) echo "$blocked" ;;
+	auto-pci-cell.main.enabled) echo "${peer:-0}" ;;
+	*) return 1 ;;
+	esac
+}
 ubus() {
 	local name IFS=' '
 	for name in $interfaces; do echo "network.interface.$name"; done
@@ -101,7 +109,11 @@ check_data
 clock=$((clock + 30))
 check_data
 expect "$calls" '' 'firmware lock suppresses both reconnect paths'
-blocked=0 calls=
+blocked=0 peer=1 calls=
+reconnect
+expect "$?" 2 'original Auto Pci Cell suppresses reconnect'
+expect "$calls" '' 'original Auto Pci Cell keeps control of the interface'
+peer=0 calls=
 fix_data; expect "$?" 1 'failed probes after reconnect must be reported'
 expect "$calls" 'second ' 'repair reconnects the matched interface once'
 ping_rc=0

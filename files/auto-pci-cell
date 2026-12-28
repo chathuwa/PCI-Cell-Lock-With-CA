@@ -1,8 +1,10 @@
 #!/bin/sh
 
-NAME=auto-pci-cell
-RUN=${APC_RUN:-/var/run/auto-pci-cell}
-DATA=${APC_DATA:-/etc/auto-pci-cell}
+NAME=auto-pci-cell-ca
+RUN=${APC_RUN:-/var/run/auto-pci-cell-ca}
+DATA=${APC_DATA:-/etc/auto-pci-cell-ca}
+PEER_ORIG=${APC_PEER_ORIG:-/etc/auto-pci-cell/original}
+PEER_INIT=/etc/init.d/auto-pci-cell
 UPTIME=${APC_UPTIME:-/proc/uptime}
 FXS_STATE=${APC_FXS_STATE:-/var/run/fxsd.state}
 RJ11_STATE=${APC_RJ11_STATE:-/var/run/aw1000-rj11d.state}
@@ -187,8 +189,31 @@ check_list() {
 	STARTED=0
 }
 
+peer_lock_on() {
+	# The original app may still be restoring its saved lock after switch-off.
+	# Removing the original package can leave its modified UCI file behind.
+	[ -f "$PEER_ORIG" ] || { [ -f "$PEER_INIT" ] && [ "$(uci -q get auto-pci-cell.main.enabled)" = 1 ]; }
+}
+
 other_lock_on() {
-	[ "$(uci -q get pcilock.cfg.enabled)" = 1 ]
+	peer_lock_on || [ "$(uci -q get pcilock.cfg.enabled)" = 1 ]
+}
+
+pause_for_peer() {
+	local i=1
+
+	# Rediscover the modem and its actual lock after the other app lets go.
+	# Preserve our own original lock so a pending restore can still finish.
+	STATE=peer_lock DETAIL= PORT= STARTED=0 TARGET=0 RECOVERY=1 PENDING=0 ROLLBACK=
+	BAD_SINCE= MISMATCH_SINCE= CALM_SINCE=0 CA_SAMPLE= PROTECT=none
+	DATA_PORT= DATA_STATE= STALE_SINCE= DATA_SEEN=0
+	S_ST=err S_PCI= S_EAR= S_BAND= S_RSRP= S_RSRQ= S_RSSI= S_SINR=
+	NEIGH_LIST= NEIGH_OK=0
+	while [ "$i" -le "$N" ]; do
+		eval "SEEN_$i=0"
+		i=$((i + 1))
+	done
+	phone_state
 }
 
 load_config() {
@@ -226,6 +251,7 @@ at() {
 
 	AT_OUT=
 	[ -n "$PORT" ] || return 1
+	peer_lock_on && return 1
 	if [ "$PORT" = 5gmodem ]; then
 		AT_OUT=$("$G5_AT" "$(g5_port)" "$1" "${2:-5}" 2>/dev/null) || return 1
 		at_tidy
@@ -291,6 +317,8 @@ qm_at() {
 	mkdir -p /var/lock
 	(
 		flock -x 9 || exit 1
+		# The original app can acquire control while this command is queued.
+		peer_lock_on && exit 1
 		if [ "$(uci -q get qmodem.main.at_tool)" = 1 ] || ! command -v tom_modem >/dev/null; then
 			sms_tool_q -d "$p" at "$1"
 		else
@@ -568,7 +596,9 @@ take_over() {
 	local saved
 
 	# L_VAL is the per-switch snapshot. ORIG survives until management ends.
+	other_lock_on && return 1
 	read_lock || return 1
+	other_lock_on && return 1
 	if [ -f "$ORIG" ]; then
 		read -r saved < "$ORIG" && valid_lock "$saved"
 		return
@@ -1298,6 +1328,10 @@ tick_on() {
 
 	CA_SAMPLE=
 	if other_lock_on; then
+		if peer_lock_on; then
+			pause_for_peer
+			return
+		fi
 		STATE=other_lock
 		STALE_SINCE=
 		DATA_SEEN=0
@@ -1445,7 +1479,7 @@ release() {
 	[ -f "$ORIG" ] || return 0
 	load_config
 	if other_lock_on; then
-		echo "firmware PCI lock is active, lock left as it is" >&2
+		echo "Auto Pci Cell or the firmware PCI lock is active, lock left as it is" >&2
 		return 1
 	fi
 	[ "$OFF_ACTION" != keep ] || { turn_off; return; }
@@ -1463,7 +1497,6 @@ release() {
 
 main() {
 	mkdir -p "$RUN"
-	rm -f "$DATA"/ca_* 2>/dev/null
 	load_config
 	[ -f "$HISTORY" ] || : > "$HISTORY"
 	STATE=no_modem
@@ -1474,6 +1507,12 @@ main() {
 			STATE=off
 			write_status
 			sleep 10
+			continue
+		fi
+		if peer_lock_on; then
+			pause_for_peer
+			write_status
+			sleep "$INTERVAL"
 			continue
 		fi
 		if [ -z "$PORT" ]; then

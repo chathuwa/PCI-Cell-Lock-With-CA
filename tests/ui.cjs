@@ -5,17 +5,19 @@ const test = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
 const read = name => fs.readFileSync(path.join(__dirname, '../files', name), 'utf8');
-const loadView = new Function('_', 'rpc', 'view', 'uci', 'ui', 'E', 'form', 'poll', read('auto-pci-cell.js'));
+const loadView = new Function('_', 'rpc', 'view', 'uci', 'ui', 'E', 'form', 'poll', 'L', read('auto-pci-cell.js'));
+const pkgName = 'auto-pci-cell-ca';
 class ListValue {}
 
 // Run the real LuCI view with a small form, DOM and staged UCI store.
 async function render(status = {}, rows = []) {
-	const options = {}, inputs = {};
+	const options = {}, inputs = {}, calls = {};
 	let applied = false;
 	const uci = {
-		sections: (pkg, type) => type === 'cell' ? rows : [],
-		add(pkg, type) { rows.push({ type }); return rows.length - 1; },
-		set(pkg, id, key, value) { rows[id][key] = value; },
+		load(pkg) { assert.equal(pkg, pkgName); },
+		sections(pkg, type) { assert.equal(pkg, pkgName); return type === 'cell' ? rows : []; },
+		add(pkg, type) { assert.equal(pkg, pkgName); rows.push({ type }); return rows.length - 1; },
+		set(pkg, id, key, value) { assert.equal(pkg, pkgName); rows[id][key] = value; },
 		save: async () => {}
 	};
 	const ui = {
@@ -39,6 +41,7 @@ async function render(status = {}, rows = []) {
 		cfgsections: () => rows.map((_, n) => n)
 	};
 	class FormMap {
+		constructor(pkg) { assert.equal(pkg, pkgName); }
 		section() { return section; }
 		async save(callback) {
 			if (inputs.edit) inputs.edit();
@@ -48,15 +51,23 @@ async function render(status = {}, rows = []) {
 		async render() {}
 	}
 	const E = (tag, attrs, body) => ({ tag, attrs, body, dataset: {} });
-	const view = loadView(x => x, { declare() {} }, { extend: x => x }, uci, ui, E,
-		{ Map: FormMap, DynamicList, ListValue }, { add() {} });
-	const page = await view.render([{ running: true, ...status }, []]);
+	const rpc = {
+		declare({ object, method }) {
+			calls[method] = object;
+			return async () => method === 'ports' ? [] : { running: true, ...status };
+		}
+	};
+	const view = loadView(x => x, rpc, { extend: x => x }, uci, ui, E,
+		{ Map: FormMap, DynamicList, ListValue }, { add() {} }, { resolveDefault: x => x });
+	const page = await view.render(await view.load());
 	const contents = el => Array.isArray(el) ? el.flatMap(contents)
 		: el?.tag ? [el, ...contents(el.body)] : [el];
 	const nodes = contents(page.body[1]);
 	return {
+		calls, styles: page.body[0].body,
+		historyId: nodes.find(el => el?.attrs?.id)?.attrs.id,
 		heading: nodes.find(el => el?.tag === 'h2')?.body,
-		badgeGroups: nodes.filter(el => el?.attrs?.class === 'apc-badges')
+		badgeGroups: nodes.filter(el => el?.attrs?.class === 'apcca-badges')
 			.map(el => el.body.filter(Boolean).map(pill => pill.body)),
 		button: nodes.find(el => el?.tag === 'button'),
 		text: nodes.filter(el => typeof el === 'string').join(' '),
@@ -68,11 +79,39 @@ const mainCells = n => Array.from({ length: n }, (_, i) =>
 	({ enabled: i ? '1' : '0', pci: String(i + 1), earfcn: '500' }));
 const timed = { list: '0', nearby: '525:175:-80' };
 
-test('the LuCI menu and heading use the CA title on the existing route', async () => {
-	const entry = JSON.parse(read('menu.json'))['admin/services/auto-pci-cell'];
+test('the CA menu, settings, view, RPC calls and permissions are independent of Auto Pci Cell', async () => {
+	const menu = JSON.parse(read('menu.json')), acl = JSON.parse(read('acl.json'));
+	const route = 'admin/services/' + pkgName, grant = 'luci-app-' + pkgName;
+	assert.deepEqual(Object.keys(menu), [route]);
+	const entry = menu[route];
 	assert.equal(entry.title, 'Auto Pci Cell with CA');
-	assert.deepEqual(entry.action, { type: 'view', path: 'auto-pci-cell' });
-	assert.equal((await render()).heading, entry.title);
+	assert.equal(entry.order, 62);
+	assert.deepEqual(entry.action, { type: 'view', path: pkgName });
+	assert.deepEqual(entry.depends, { acl: [grant], uci: { [pkgName]: true } });
+	assert.deepEqual(Object.keys(acl), [grant]);
+	const page = await render();
+	assert.equal(page.heading, entry.title);
+	assert.deepEqual(page.calls, { status: pkgName, ports: pkgName, test_port: pkgName, clear_history: pkgName });
+	for (const [access, methods] of [['read', ['status', 'ports', 'test_port']], ['write', ['clear_history']]]) {
+		const rule = acl[grant][access];
+		assert.deepEqual(rule.uci, [pkgName]);
+		assert.deepEqual(rule.ubus, { [pkgName]: methods });
+	}
+});
+
+test('the CA style rules and history element do not target the original view', async () => {
+	const page = await render();
+	assert.doesNotMatch(page.styles, /\bapc\b/);
+	assert.equal(page.historyId, 'apcca-hist');
+});
+
+test('when the original app owns the lock the CA page explains how to resume safely', async () => {
+	for (const enabled of ['0', '1']) {
+		const page = await render({ state: 'peer_lock', enabled, data: 'up' });
+		assert.match(page.text, /CA locking paused.*original Auto Pci Cell.*enabled or restoring.*modem polling.*disable.*original.*wait/i);
+		assert.doesNotMatch(page.text, /peer_lock|Switching Allowed|not running|AT port|Data working|No service|Unavailable|modem not found/i);
+	}
+	assert.doesNotMatch((await render({ state: 'locked' })).text, /original Auto Pci Cell/i);
 });
 
 test('a short timed list cannot bypass the main limit including disabled rows', async () => {
