@@ -83,10 +83,24 @@ qm_tool() {
 }
 
 qm_at() {
-	local p k t=$2
+	local p k t=$2 section esc reply status
 
 	p=$(qm_port)
 	case "$p" in /dev/*[!A-Za-z0-9_/.-]*|'') return 1 ;; esac
+	# Share the configured reader instead of competing with at-daemon for
+	# the reply. Match the exact device, since each port has its own setting.
+	section=$(uci -q show qmodem | awk -F"'" -v port="$p" '
+		$1 ~ /\.at_port=$/ && $2 == port { sub(/\.at_port=$/, "", $1); print $1; exit }')
+	if [ -n "$section" ] && [ "$(uci -q get "$section.use_ubus")" = 1 ]; then
+		peer_lock_on && return 1
+		esc=$(printf '%s' "$1" | sed 's/"/\\"/g')
+		reply=$(ubus -t $((t + 3)) call at-daemon sendat \
+			"{\"at_port\":\"$p\",\"at_cmd\":\"$esc\",\"timeout\":$t}" 2>/dev/null) || return 1
+		status=$(printf '%s\n' "$reply" | jsonfilter -e '@.status' 2>/dev/null)
+		case "$status" in ''|success|0) ;; *) return 1 ;; esac
+		printf '%s\n' "$reply" | jsonfilter -e '@.response' 2>/dev/null
+		return
+	fi
 	k=$(printf '%s' "$p" | tr -c 'A-Za-z0-9_' '_')
 	mkdir -p /var/lock
 	(

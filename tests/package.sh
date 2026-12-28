@@ -174,6 +174,41 @@ for program in daemon rpcd; do
 		if qm_at AT 5; then exit 1; fi
 		test -f "$PEER_ORIG"
 		rm "$PEER_ORIG"
+		# A QModem device assigned to at-daemon must use the same queue.
+		busy=0
+		uci() {
+			case "$2:$3" in
+			show:qmodem)
+				echo "qmodem.first.at_port='/dev/other'"
+				echo "qmodem.first.use_ubus='1'"
+				echo "qmodem.second.at_port='/dev/test'"
+				echo "qmodem.second.use_ubus='$shared'" ;;
+			get:qmodem.second.use_ubus) echo "$shared" ;;
+			*) echo 0 ;;
+			esac
+		}
+		ubus() {
+			if [ "$1" = list ]; then echo at-daemon; return; fi
+			[ "$3 $4 $5" = 'call at-daemon sendat' ] || return 1
+			case "$6" in
+			*'"at_port":"/dev/test"'*'"at_cmd":"AT+QCAINFO"'*'"timeout":3'*) ;;
+			*) return 1 ;;
+			esac
+			[ "$lost" = 0 ] || return 1
+			echo '{"status":"success","response":"OK"}'
+		}
+		jsonfilter() {
+			case "$*" in
+			*response*) echo OK ;;
+			*status*) echo success ;;
+			esac
+		}
+		shared=0 lost=0
+		[ "$(qm_at AT+QCAINFO 3)" = sent ] || exit 1
+		shared=1
+		[ "$(qm_at AT+QCAINFO 3)" = OK ] || fail "ignored QModem ubus mode for $program"
+		lost=1
+		if qm_at AT+QCAINFO 3; then exit 1; fi
 	)
 done
 

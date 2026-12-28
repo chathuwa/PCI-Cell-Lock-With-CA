@@ -61,6 +61,10 @@ S_ST=err
 CA_TARGET=0
 CA_SAMPLE=
 CA_COUNT=
+CA_LAST_KEY=
+CA_LAST_COUNT=
+CA_LAST_TIME=
+CA_LAST_TICK=0
 CA_SEARCH=
 CA_TRIED=0
 CA_VISITED=
@@ -318,10 +322,24 @@ qm_tool() {
 }
 
 qm_at() {
-	local p k t=$2
+	local p k t=$2 section esc reply status
 
 	p=$(qm_port)
 	case "$p" in /dev/*[!A-Za-z0-9_/.-]*|'') return 1 ;; esac
+	# Share the configured reader instead of competing with at-daemon for
+	# the reply. Match the exact device, since each port has its own setting.
+	section=$(uci -q show qmodem | awk -F"'" -v port="$p" '
+		$1 ~ /\.at_port=$/ && $2 == port { sub(/\.at_port=$/, "", $1); print $1; exit }')
+	if [ -n "$section" ] && [ "$(uci -q get "$section.use_ubus")" = 1 ]; then
+		peer_lock_on && return 1
+		esc=$(printf '%s' "$1" | sed 's/"/\\"/g')
+		reply=$(ubus -t $((t + 3)) call at-daemon sendat \
+			"{\"at_port\":\"$p\",\"at_cmd\":\"$esc\",\"timeout\":$t}" 2>/dev/null) || return 1
+		status=$(printf '%s\n' "$reply" | jsonfilter -e '@.status' 2>/dev/null)
+		case "$status" in ''|success|0) ;; *) return 1 ;; esac
+		printf '%s\n' "$reply" | jsonfilter -e '@.response' 2>/dev/null
+		return
+	fi
 	k=$(printf '%s' "$p" | tr -c 'A-Za-z0-9_' '_')
 	mkdir -p /var/lock
 	(
@@ -447,27 +465,41 @@ read_serving() {
 # AT helpers remove quotes and spaces. Decode LTE fields per Quectel
 # RG50xQ/RM5xxQ manual 5.21. NR rows use a different layout in NSA mode.
 read_ca() {
-	at 'AT+QCAINFO' 1 || return 1
+	# Allow the modem helper time to read all lines, including the final OK.
+	at 'AT+QCAINFO' 3 || { echo timeout; return 1; }
 	printf '%s\n' "$AT_OUT" | awk -F, -v ear="$S_EAR" -v pci="$S_PCI" '
 		BEGIN {
 			mhz[6] = 1.4; mhz[15] = 3; mhz[25] = 5
 			mhz[50] = 10; mhz[75] = 15; mhz[100] = 20
 		}
+		{ gsub(/[[:space:]"]/, "") }
 		/^$|^AT\+QCAINFO$/ { next }
 		/^OK$/ { ok = 1; next }
+		/^(ERROR|BUSY|NOCARRIER|\+CM[ES]ERROR.*)$/ { error_reply = 1; next }
+		# Unsolicited messages can arrive in the middle of a serial reply.
+		/^\+(CEREG|CGREG|CREG|C5GREG|QIND|QIURC|QNETDEVSTATUS|CMTI|QUSIM):/ { noise = 1; next }
 		{
 			role = toupper($1)
 			if (role !~ /^\+QCAINFO:[PS]CC$/) { bad = 1; next }
 			sub(/^\+QCAINFO:/, "", role)
 			have_row = 1
 			if (role == "SCC" && $4 ~ /^NR5GBAND/) next
-			if ($4 !~ /^LTEBAND[1-9][0-9]*$/ || $2 !~ /^[0-9]+$/ || $2 > 262143 ||
-			    $6 !~ /^[0-9]+$/ || $6 > 503 || $5 !~ /^[012]$/ || seen[$2,$6]++) {
+			# Some firmware omits the PCI of an inactive secondary.
+			id = $6
+			if (role == "SCC" && $5 ~ /^[01]$/ && id == "-") id = ""
+			else if (id !~ /^[0-9]+$/ || id > 503) { bad = 1; next }
+			if ($4 !~ /^LTEBAND[1-9][0-9]*$/ || $2 !~ /^[0-9]+$/ || $2 > 262143 || $5 !~ /^[012]$/) {
 				bad = 1; next
 			}
+			if (($2,id) in seen) {
+				if (seen[$2,id] != $0) bad = 1
+				next
+			}
+			seen[$2,id] = $0
 			if (role == "PCC") {
 				# Discard a sample spanning a handover.
-				if (primary || $5 != 1 || $2 != ear || $6 != pci) { bad = 1; next }
+				if ($5 != 1 || $2 != ear || id != pci) { changed = 1; next }
+				if (primary) { bad = 1; next }
 				primary = 1
 				state = "active"
 			} else {
@@ -481,10 +513,12 @@ read_ca() {
 				total += bw
 			}
 			rsrp = ($7 ~ /^-[0-9]+$/ && $7 >= -140 && $7 <= -44 ? $7 : "")
-			row[role == "PCC" ? 1 : secondary + 1] = role "," substr($4, 8) "," $6 "," $2 "," bw "," rsrp "," state
+			row[role == "PCC" ? 1 : secondary + 1] = role "," substr($4, 8) "," id "," $2 "," bw "," rsrp "," state
 		}
 		END {
-			if (bad || !ok || (have_row && !primary)) exit 1
+			if (error_reply) { print "modem"; exit 1 }
+			if (changed) { print "changed"; exit 1 }
+			if (bad || !ok || ((have_row || noise) && !primary)) { print "invalid"; exit 1 }
 			print "ca_state=" (count > 1 ? "active" : "inactive")
 			# A bare OK also means there are no active secondary carriers.
 			if (!primary) exit
@@ -517,8 +551,21 @@ ca_met() {
 }
 
 sample_ca() {
+	local retry=1 reason
+
 	CA_COUNT=
-	CA_SAMPLE=$(read_ca) || CA_SAMPLE=ca_state=unavailable
+	# Trial verification already polls within a bounded observation window.
+	[ "$1" != trial ] || retry=0
+	while ! CA_SAMPLE=$(read_ca); do
+		reason=${CA_SAMPLE:-invalid}
+		[ "$reason" != changed ] || CA_LAST_KEY=
+		if [ "$retry" = 0 ] || peer_lock_on; then
+			CA_SAMPLE="ca_state=unavailable${NL}ca_error=$reason"
+			return 0
+		fi
+		retry=0
+		sleep 1
+	done
 	case "$CA_SAMPLE" in
 	ca_state=active"$NL"*)
 		CA_COUNT=${CA_SAMPLE#*ca_count=}
@@ -1403,6 +1450,10 @@ cell_state() {
 write_status() {
 	local i=1 f=$STATUS.new met
 
+	# History for the UI is valid only for a continuous stay on this primary.
+	if [ "$S_ST" != lte ] || [ "$STATE" = switching ] || [ "$CA_LAST_KEY" != "$PORT|$S_EAR|$S_PCI" ]; then
+		CA_LAST_KEY=
+	fi
 	serving_idx
 	SERVING_IDX=$R
 	now
@@ -1456,6 +1507,18 @@ write_monitored_status() {
 	if [ -z "$CA_SAMPLE" ] && [ "$S_ST" = lte ]; then
 		if { [ "$CA_TARGET" -gt 0 ] && [ "$ENABLED" = 1 ] && [ "$STATE" = locked ]; } || watched; then
 			sample_ca
+		fi
+	fi
+	# Keep only a short-lived, timestamped summary. Never feed cached carriers
+	# into rankings, search decisions, or trial verification.
+	if [ "$S_ST" = lte ] && [ -z "$ROLLBACK" ] && [ -n "$CA_SAMPLE" ]; then
+		now
+		if [ -n "$CA_COUNT" ]; then
+			CA_LAST_KEY="$PORT|$S_EAR|$S_PCI"
+			CA_LAST_COUNT=$CA_COUNT CA_LAST_TICK=$NOW
+			CA_LAST_TIME=$(date +%s)
+		elif [ "$CA_LAST_KEY" = "$PORT|$S_EAR|$S_PCI" ] && [ $((NOW - CA_LAST_TICK)) -le 45 ]; then
+			CA_SAMPLE="$CA_SAMPLE${NL}ca_last_count=$CA_LAST_COUNT${NL}ca_last_time=$CA_LAST_TIME"
 		fi
 	fi
 	write_status "$CA_SAMPLE"

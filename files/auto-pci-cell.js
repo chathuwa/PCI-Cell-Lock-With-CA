@@ -148,6 +148,13 @@ var CA_RESULTS = {
 	ca_data: [ _('Data failed or unverified'), 'warn' ]
 };
 
+var CA_ERRORS = {
+	timeout: _('No response to AT+QCAINFO. If this continues, test the AT port.'),
+	modem: _('The modem was busy or rejected AT+QCAINFO.'),
+	changed: _('The primary cell changed during the CA check.'),
+	invalid: _('The modem returned an invalid or incomplete CA reading.')
+};
+
 var CA_SEARCH = {
 	observing: _('Checking which listed neighbours are reachable'),
 	scheduled: _('Waiting for the scheduled search window'),
@@ -256,16 +263,32 @@ function caTarget(s) {
 	return /^[234]$/.test(s.ca_target) ? +s.ca_target : 0;
 }
 
-function renderCATarget(s, count) {
+function renderCATarget(s, count, retrying) {
 	var target = caTarget(s);
 	if (!target)
 		return '';
-	var label = _('Minimum') + ' ' + target + 'CA · ';
+	var label = _('Minimum') + ' ' + target + 'CA';
+	if (retrying && s.enabled == '1')
+		return pill(label);
+	label += ' · ';
 	if (s.enabled != '1')
 		return pill(label + _('Locking off'));
 	if (count == null)
 		return pill(label + _('Unknown'));
 	return count >= target ? pill(label + _('Reached'), 'info') : pill(label + _('Below target'), 'warn');
+}
+
+function renderCAError(s, reason) {
+	var time = new Date(s.ca_last_time * 1000);
+	var last = '';
+	if (/^[1-9][0-9]*$/.test(s.ca_last_count) && time.getTime() > 0) {
+		var reading = s.ca_last_count == '1' ? _('no active CA') : s.ca_last_count + 'CA';
+		last = _('Last confirmed') + ' ' + reading + ' ' + _('at') + ' ' + time.toLocaleTimeString();
+	}
+	return E('div', { 'class': 'apcca-note' }, [
+		E('div', {}, reason),
+		last ? E('div', {}, last) : ''
+	]);
 }
 
 function restartSearch(ev) {
@@ -309,7 +332,7 @@ function renderCASearch(s, map, count) {
 }
 
 function renderCA(s, map) {
-	var label, kind = '', carriers = [], secondary = 0, count = null;
+	var label, kind = '', carriers = [], secondary = 0, count = null, error;
 	var active = s.ca_state == 'active' && +s.ca_count > 1;
 
 	if (!s.running)
@@ -322,6 +345,11 @@ function renderCA(s, map) {
 		label = _('5G standalone');
 	else if (s.ca_state == 'waiting')
 		label = _('Waiting for modem');
+	else if (s.serving == 'lte' && s.ca_state == 'unavailable' && CA_ERRORS[s.ca_error]) {
+		error = CA_ERRORS[s.ca_error];
+		label = _('Retrying');
+		kind = 'warn';
+	}
 	else if (s.serving == 'lte' && (active || s.ca_state == 'inactive')) {
 		count = active ? +s.ca_count : 0;
 		label = active ? s.ca_count + 'CA ' + _('active') : _('No active CA');
@@ -351,11 +379,11 @@ function renderCA(s, map) {
 			E('span', {}, _('Carrier aggregation (LTE)')),
 			E('div', { 'class': 'apcca-badges' }, [
 				pill(label, kind),
-				renderCATarget(s, count)
+				renderCATarget(s, count, error)
 			]),
 			rows.length ? E('span', { 'class': 'apcca-ca-total' }, _('Total active bandwidth') + ' ' + (s.ca_bandwidth ? s.ca_bandwidth + ' MHz' : '-')) : ''
 		]),
-		renderCASearch(s, map, count),
+		error ? renderCAError(s, error) : renderCASearch(s, map, count),
 		rows.length ? table([ _('Carrier'), _('Band'), 'PCI', 'EARFCN', _('Bandwidth'), 'RSRP', _('Status') ], rows) : ''
 	]);
 }

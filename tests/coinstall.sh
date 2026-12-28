@@ -8,7 +8,8 @@ release=$(sed -n 's/^PKG_RELEASE:=//p' Makefile)
 ca="$PWD/dist/auto-pci-cell-ca-$version-r$release.apk"
 original="$PWD/dist/auto-pci-cell-0.5.0-r1.apk"
 previous="$PWD/dist/auto-pci-cell-0.6.1-r1.apk"
-ca_070="$PWD/dist/auto-pci-cell-ca-0.7.0-r1.apk"
+upgrade_from=0.8.0-r1
+previous_ca="$PWD/dist/auto-pci-cell-ca-$upgrade_from.apk"
 box=$(mktemp -d /tmp/auto-pci-coinstall.XXXXXX)
 trap 'case "$box" in /tmp/auto-pci-coinstall.??????) rm -rf "$box" ;; esac' EXIT
 
@@ -61,8 +62,8 @@ check_pair() {
 check_upgrade() {
 	local root="$box/upgrade" name pci ear path
 	mkdir "$root"
-	test_apk --initdb add "$box/fixture.apk" "$original" "$ca_070"
-	apk --root "$root" info -e auto-pci-cell=0.5.0-r1 auto-pci-cell-ca=0.7.0-r1
+	test_apk --initdb add "$box/fixture.apk" "$original" "$previous_ca"
+	apk --root "$root" info -e auto-pci-cell=0.5.0-r1 "auto-pci-cell-ca=$upgrade_from"
 
 	# Different cells make accidental copying between the two apps detectable.
 	for name in auto-pci-cell auto-pci-cell-ca; do
@@ -87,7 +88,7 @@ check_upgrade() {
 	apk --root "$root" info -e auto-pci-cell=0.5.0-r1 "auto-pci-cell-ca=$version-r$release"
 	check_apps
 	sha256sum -c "$box/upgrade-saved" >/dev/null
-	echo "ok upgrade preserved both apps, settings, saved locks and histories from CA 0.7.0 to $version"
+	echo "ok upgrade preserved both apps, settings, saved locks and histories from CA $upgrade_from to $version-r$release"
 }
 
 check_pair original-first "$original" "$ca" auto-pci-cell auto-pci-cell-ca

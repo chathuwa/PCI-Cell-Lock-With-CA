@@ -400,10 +400,98 @@ ca_count=2'
 		'+QCAINFO:PCC,400,75,LTEBAND1,0,175,-83' \
 		'+QCAINFO:PCC,400,75,LTEBAND1,1,176,-83'; do
 		write_monitored_status
-		expect "$(grep '^ca_' "$STATUS")" 'ca_state=unavailable'
+		expect "$(grep '^ca_state=' "$STATUS")" 'ca_state=unavailable'
+		expect "$(grep -E '^ca_(count|bandwidth)=' "$STATUS")" ''
 		expect "$(grep '^carrier_' "$STATUS")" ''
 		expect "$STATE/$AT_FAILS/$writes" locked/0/0
 	done
+}
+
+ca_transient() {
+	S_ST=lte S_PCI=252 S_EAR=525 STATE=locked CA_TARGET=4
+	at() {
+		if [ ! -s "$HISTORY" ]; then
+			echo "$1 $2" >> "$HISTORY"
+			return 1
+		fi
+		echo "$1 $2" >> "$HISTORY"
+		AT_OUT='+QCAINFO:PCC,525,75,LTEBAND1,1,252,-89
++QCAINFO:SCC,1725,100,LTEBAND3,2,240,-83
++QCAINFO:SCC,400,50,LTEBAND1,2,252,-87
+OK'
+	}
+	write_monitored_status
+	expect "$(grep '^ca_count=' "$STATUS")" ca_count=3
+	expect "$(grep '^ca_bandwidth=' "$STATUS")" ca_bandwidth=45
+	expect "$(cat "$HISTORY")" 'AT+QCAINFO 3
+AT+QCAINFO 3'
+	expect "$(grep '^ca_error=' "$STATUS")" ''
+	expect "$STATE/$AT_FAILS/$writes" locked/0/0
+}
+
+ca_noisy() {
+	S_ST=lte S_PCI=252 S_EAR=525 STATE=locked CA_TARGET=4
+	ca_reply='+CEREG: 1
++QCAINFO:	"PCC",525,75,"LTE BAND 1",1,252,-89
++QIND: "smsfull","SM"
++QCAINFO: "SCC",1725,100,"LTE BAND 3",2,240,-83
++QCAINFO: "SCC",1725,100,"LTE BAND 3",2,240,-83
++QCAINFO: "SCC",400,50,"LTE BAND 1",2,252,-87
++QCAINFO: "SCC",3650,50,"LTE BAND 8",1,-,-
+OK'
+	write_monitored_status
+	expect "$(grep '^ca_count=' "$STATUS")" ca_count=3
+	expect "$(grep '^ca_bandwidth=' "$STATUS")" ca_bandwidth=45
+	expect "$(grep '^carrier_4=' "$STATUS")" 'carrier_4=SCC,8,,3650,10,,inactive'
+	for ca_reply in '+CEREG: 1' '+QCAINFO:PCC,525,75,LTEBAND1,1,252,-89
++QCAINFO:SCC,1725,100,LTEBAND3,2,240,-83
++QCAINFO:SCC,1725,100,LTEBAND3,1,240,-83
+OK' '+QCAINFO:PCC,525,75,LTEBAND1,1,252,-89
++QCAINFO:SCC,1725,100,LTEBAND3,2,-,-
+OK'; do
+		write_monitored_status
+		expect "$(grep '^ca_error=' "$STATUS")" ca_error=invalid
+		expect "$CA_COUNT" ''
+	done
+}
+
+ca_last_confirmed() {
+	S_ST=lte S_PCI=175 S_EAR=400 STATE=locked CA_TARGET=4
+	date() { echo "$clock"; }
+	ca_reply='+QCAINFO:PCC,400,75,LTEBAND1,1,175,-83
++QCAINFO:SCC,1300,100,LTEBAND3,2,55,-88
+OK'
+	write_monitored_status
+	ca_reply=BUSY
+	write_monitored_status
+	expect "$(grep '^ca_error=' "$STATUS")" ca_error=modem
+	expect "$(grep '^ca_last_count=' "$STATUS")" ca_last_count=2
+	expect "$(grep '^ca_last_time=' "$STATUS")" ca_last_time=1000
+	expect "$(grep -E '^carrier_|^ca_(count|bandwidth)=' "$STATUS")/$CA_COUNT" /
+	clock=1060 ca_reply=
+	write_monitored_status
+	expect "$(grep '^ca_error=' "$STATUS")" ca_error=timeout
+	expect "$(grep '^ca_last_' "$STATUS")" ''
+	ca_reply=OK; write_monitored_status
+	ca_reply='+QCAINFO:PCC,400,75,LTEBAND1,1,176,-83'
+	write_monitored_status
+	expect "$(grep '^ca_error=' "$STATUS")" ca_error=changed
+	expect "$(grep '^ca_last_' "$STATUS")" ''
+	ca_reply=OK; write_monitored_status
+	PORT=different ca_reply=ERROR
+	write_monitored_status
+	expect "$(grep '^ca_last_' "$STATUS")" ''
+	expect "$writes" 0
+}
+
+ca_no_stale_search() {
+	search_setup
+	search_tick 0
+	ca_reply=ERROR
+	search_tick 30
+	expect "$TARGET/$writes/$CA_COUNT" 1/0/
+	expect "$(grep '^ca_search=' "$STATUS")" ca_search=unavailable
+	expect "$(grep '^ca_last_count=' "$STATUS")" ca_last_count=3
 }
 
 ca_main_loop() {
@@ -737,6 +825,7 @@ for test in backup_failure fallback retry_rollback existing_backup empty_list em
 	foreign_lock manual_unlock no_backup_release invalid_backup \
 	call_states phone_grace switch_history disabled firmware_pause peer_pause peer_handoff peer_removed single_failure schedules \
 	neighbour_expiry canonical_cells ca_active ca_idle ca_errors ca_main_loop ca_watched_only \
+	ca_transient ca_noisy ca_last_confirmed ca_no_stale_search \
 	ca_settings ca_target_preference ca_probe_and_loss ca_ranking search_from_first search_once \
 	search_guards search_data_failure search_minimum search_skip search_active_secondary \
 	search_interrupted search_peer_change search_delayed_rollback; do

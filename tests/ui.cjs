@@ -332,6 +332,51 @@ test('CA preference is explained in switch history', async () => {
 
 const searching = { ...aggregated, enabled: '1', state: 'locked', ca_target: '4', ca_tried: '1' };
 
+const retrying = {
+	...searching, ca_state: 'unavailable', ca_search: 'unavailable', ca_error: 'timeout',
+	ca_last_count: '3', ca_last_time: '1774000000'
+};
+
+test('CA retries explain each LTE query failure once without comparing a stale count', async () => {
+	for (const [ca_error, reason] of [
+		['timeout', /no response.*AT port/i], ['modem', /modem.*busy.*rejected/i],
+		['changed', /primary cell changed/i], ['invalid', /invalid or incomplete/i]
+	]) {
+		const page = await render({ ...retrying, ca_error });
+		assert.deepEqual(page.badgeGroups[1], ['Retrying', 'Minimum 4CA']);
+		assert.match(page.text, reason);
+		assert.ok(page.text.includes('Last confirmed 3CA at ' + new Date(+retrying.ca_last_time * 1000).toLocaleTimeString()));
+		assert.doesNotMatch(page.text, /Unknown|Below target|Reached|3CA active|45 MHz|Primary B1|Secondary 1|Waiting for a valid CA|Search again/);
+	}
+});
+
+test('last confirmed readings are informational for Auto and cannot restart a stopped manual search', async () => {
+	const auto = await render({ ...retrying, ca_target: '0', ca_last_count: '1' });
+	assert.deepEqual(auto.badgeGroups[1], ['Retrying']);
+	assert.match(auto.text, /Last confirmed no active CA at /);
+	assert.doesNotMatch(auto.text, /Minimum|CA search|Search again/);
+	for (const ca_last_count of ['1', '3', '4']) {
+		const page = await render({ ...retrying, ca_last_count, ca_search: 'complete' });
+		assert.equal(page.search, undefined);
+		assert.doesNotMatch(page.text, /Below target|Reached|Total active bandwidth/);
+	}
+});
+
+test('CA retry details require usable data and disappear on fresh readings or a change of service', async () => {
+	for (const status of [{ ca_last_count: '' }, { ca_last_count: '0' }, { ca_last_time: '' }, { ca_last_time: 'bad' }]) {
+		const { text } = await render({ ...retrying, ...status });
+		assert.match(text, /Retrying/);
+		assert.doesNotMatch(text, /Last confirmed|Invalid Date/);
+	}
+	for (const status of [{ running: false }, { state: 'switching' }, { serving: 'other' }, { serving: 'none' }, { ca_state: 'active' }])
+		assert.doesNotMatch((await render({ ...retrying, ...status })).text, /Retrying|Last confirmed|No response/i);
+	for (const ca_error of [undefined, 'legacy']) {
+		const { text } = await render({ ...searching, ca_state: 'unavailable', ca_error });
+		assert.match(text, /Unavailable/);
+		assert.doesNotMatch(text, /legacy|Last confirmed|Retrying/);
+	}
+});
+
 test('one-pass progress explains delays, testing and restoring without changing the live badges', async () => {
 	for (const [ca_search, expected] of [
 		['observing', /checking.*neighbours/i], ['scheduled', /scheduled.*window/i],

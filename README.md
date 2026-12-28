@@ -24,7 +24,11 @@ On narrow screens, the status badges sit below the heading. The active carrier c
 
 Open **Services → Auto Pci Cell with CA** and look under **Carrier aggregation (LTE)**. The table shows each carrier's role, band, PCI, EARFCN, bandwidth, RSRP and status. A 15 MHz primary and two active secondary carriers of 20 and 10 MHz appear as **3CA active** with **45 MHz** of total active bandwidth.
 
-Only the registered LTE primary and active LTE secondary carriers count toward the total. Inactive and deconfigured carriers stay visible when reported. A dash marks a missing value, including the total if any active bandwidth is unknown. **No active CA** means the modem reported no active LTE secondary carriers. **Unavailable** means the app could not verify the reading.
+Only the registered LTE primary and active LTE secondary carriers count toward the total. Inactive and deconfigured carriers stay visible when reported. A dash marks a missing value, including the total if any active bandwidth is unknown. **No active CA** means the modem reported no active LTE secondary carriers.
+
+**Retrying** means the app could not verify the current reading. Regular checks allow a three-second AT timeout and retry once after a second. Cell trials already repeat checks within their observation window. If the modem is busy, the reply is incomplete or the primary changes, the page explains what happened. A **Last confirmed** count shows when a recent reading was verified on the same primary. The app keeps this summary in memory for up to 45 seconds. Only fresh readings can confirm a target or trigger a new trial.
+
+If **Retrying** persists, use **Test the port** and check the modem's `AT+QCAINFO` response. When [QModem uses its shared AT daemon](https://github.com/FUjr/QModem/blob/main/docs/rpcd-at-daemon-userguide.md) for the selected port, the app uses that queue too. The app leaves QModem settings unchanged.
 
 ### Choose a CA target
 
@@ -46,16 +50,16 @@ The daemon reads [`AT+QCAINFO`](https://www.quectel.com/content/uploads/2024/05/
 
 ## Install
 
-**Version 0.8.0 upgrades the separate CA app from v0.7.0.** The package is `auto-pci-cell-ca`. It has its own LuCI page, service, settings, history and saved lock. Installation leaves `auto-pci-cell` and its settings in place. Fresh installs start with automatic locking off and an empty list. An upgrade keeps your settings, so a manual target with probing enabled can start a search after installation.
+**Version 0.8.1 upgrades the separate CA app from v0.8.0.** The package is `auto-pci-cell-ca`. It has its own LuCI page, service, settings, history and saved lock. Installation leaves `auto-pci-cell` and its settings in place. Fresh installs start with automatic locking off and an empty list. An upgrade keeps your settings, so a manual target with probing enabled can start a search after installation.
 
-On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-ca-0.8.0-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.0/auto-pci-cell-ca-0.8.0-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.0/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
+On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-ca-0.8.1-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.1/auto-pci-cell-ca-0.8.1-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.8.1/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
 
     cd /tmp
-    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-ca-0.8.0-r1.apk
+    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-ca-0.8.1-r1.apk
 
 On MyWRT, [build the IPK](#build) and install it with opkg.
 
-    opkg install /tmp/auto-pci-cell-ca_0.8.0-1_all.ipk
+    opkg install /tmp/auto-pci-cell-ca_0.8.1-1_all.ipk
 
 Log out of LuCI and back in. Open **Services → Auto Pci Cell with CA**, add your cells and order them by preference.
 
@@ -63,7 +67,7 @@ Log out of LuCI and back in. Open **Services → Auto Pci Cell with CA**, add yo
 
 Keep both apps installed, but enable automatic locking in only one at a time. Turn off the current app in LuCI, choose **Save & Apply** and wait for it to finish releasing the lock before enabling the other app. The CA app pauses modem polling, lock changes and reconnects while the original app is enabled or has a pending release. It resumes automatically when the original app finishes.
 
-**If you installed CA v0.6.0 or v0.6.1**, those builds used the original package name. Installing v0.8.0 leaves that older build in place, so you may see two entries called **Auto Pci Cell with CA**. The older page ends in `/auto-pci-cell` and the new one ends in `/auto-pci-cell-ca`. Settings are separate and are not copied automatically.
+**If you installed CA v0.6.0 or v0.6.1**, those builds used the original package name. Installing v0.8.1 leaves that older build in place, so you may see two entries called **Auto Pci Cell with CA**. The older page ends in `/auto-pci-cell` and the new one ends in `/auto-pci-cell-ca`. Settings are separate and are not copied automatically.
 
 To restore the original app in that case, back up `/etc/config/auto-pci-cell`, disable locking on the older page and wait until `/etc/auto-pci-cell/original` is gone. Then replace the older package with your original Auto Pci Cell build, such as [v0.5.0](dist/auto-pci-cell-0.5.0-r1.apk). Check the cell list before enabling it. If you already have the original app, leave it installed.
 
