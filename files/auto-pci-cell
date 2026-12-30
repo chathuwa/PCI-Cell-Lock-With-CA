@@ -34,10 +34,10 @@ LAST_PROBE=-100000
 LAST_NEIGH=0
 LAST_DATA=0
 CALM_SINCE=0
-DATA_SEEN=0
 DATA_UNMATCHED=0
-STALE_SINCE=
-LAST_REDIAL=-100000
+DATA_DETAIL=
+DATA_TEST_TIME=
+DATA_SUCCESS_TIME=
 NEIGH_LIST=
 ON_TARGET_SINCE=0
 AT_FAILS=0
@@ -220,11 +220,17 @@ other_lock_on() {
 	peer_lock_on || [ "$(uci -q get pcilock.cfg.enabled)" = 1 ]
 }
 
+reset_data() {
+	DATA_PORT= DATA_IFC= DATA_DEV= DATA_UNMATCHED=0
+	DATA_STATE= DATA_DETAIL= DATA_TEST_TIME= DATA_SUCCESS_TIME=
+	LAST_DATA_TEST=0 LAST_DATA=0
+}
+
 clear_radio_status() {
 	local i=1
 
 	clear_serving
-	NEIGH_LIST= NEIGH_OK=0 CA_SAMPLE= DATA_STATE= PROTECT=none
+	NEIGH_LIST= NEIGH_OK=0 CA_SAMPLE= PROTECT=none
 	while [ "$i" -le "$N" ]; do
 		eval "SEEN_$i=0"
 		i=$((i + 1))
@@ -236,7 +242,7 @@ pause_for_peer() {
 	# Preserve our own original lock so a pending restore can still finish.
 	STATE=peer_lock DETAIL= PORT= STARTED=0 TARGET=0 RECOVERY=1 PENDING=0 ROLLBACK=
 	BAD_SINCE= MISMATCH_SINCE= CALM_SINCE=0
-	DATA_PORT= STALE_SINCE= DATA_SEEN=0 DATA_UNMATCHED=0
+	reset_data
 	SIGNAL_TIME=
 	clear_radio_status
 	OP_KEY= OP_NAME=
@@ -732,13 +738,14 @@ reset_search() {
 verify_ca_trial() {
 	local start rc
 
-	check_data map
+	check_data
 	now
 	start=$NOW
 	SWITCH_RESULT=ca_unknown
 	while :; do
 		other_lock_on && return 1
 		rc=0
+		[ "$DATA_UNMATCHED" = 0 ] || check_data
 		data_up || rc=$?
 		read_serving && on_cell "$1" && strong || return 1
 		sample_ca trial
@@ -940,7 +947,7 @@ cell_lock() {
 }
 
 mobile() {
-	local ifc dev
+	local ifc dev IFS=$NL
 
 	# Prefer a current IP match, then the last known interface for this
 	# modem. Without either, only a single mobile interface is unambiguous.
@@ -960,108 +967,69 @@ mobile() {
 	[ -n "$M_IFC" ]
 }
 
-# 0 = reachable, 1 = probes failed, 2 = no trustworthy check available.
-data_up() {
-	local rc=2
+# A timeout is inconclusive. Only trust explicit link-down information
+# for a logical interface previously identified by this modem's IP.
+mobile_down() {
+	local status dev
 
-	# A single visible interface may belong to a different modem while
-	# ours is attaching. Retry the address match before trusting a probe.
-	if [ "$DATA_UNMATCHED" = 1 ] && [ "$DATA_PORT" = "$PORT" ]; then
-		check_data map
-		[ "$DATA_UNMATCHED" = 0 ] || return 2
+	[ "$DATA_PORT" = "$PORT" ] && [ -n "$DATA_IFC" ] && [ -n "$DATA_DEV" ] || return 1
+	status=$(ifstatus "$DATA_IFC" 2>/dev/null) || return 1
+	[ "$(echo "$status" | jsonfilter -e '@.up' 2>/dev/null)" = false ] || return 1
+	dev=$(echo "$status" | jsonfilter -e '@.l3_device' 2>/dev/null)
+	[ -z "$dev" ] || [ "$dev" = "$DATA_DEV" ]
+}
+
+# 0 = reachable, 1 = inconclusive probes, 2 = no safe check, 3 = link down.
+# Never cycle the WAN or change routing in response to a failed check.
+data_up() {
+	local url code IFS=' '
+
+	DATA_DETAIL=
+	mobile_down && return 3
+	if [ "$DATA_UNMATCHED" = 1 ]; then
+		DATA_DETAIL=address
+		return 2
 	fi
-	mobile || return 2
+	mobile || { DATA_DETAIL=no_device; return 2; }
 	if command -v curl >/dev/null; then
-		curl --interface "$M_DEV" -o /dev/null -s -m 3 http://1.1.1.1/ 2>/dev/null && return 0
-		rc=1
+		for url in https://www.gstatic.com/generate_204 http://cp.cloudflare.com/generate_204; do
+			code=$(curl -q --interface "$M_DEV" --connect-timeout 2 --max-time 3 -s \
+				-o /dev/null -w '%{http_code}' "$url" 2>/dev/null) && [ "$code" = 204 ] && return 0
+		done
+		DATA_DETAIL=probes
 	fi
 	if command -v ping >/dev/null; then
-		ping -c 1 -W 2 -I "$M_DEV" 8.8.8.8 >/dev/null 2>&1 && return 0
-		rc=1
-	fi
-	return "$rc"
-}
-
-reconnect() {
-	local helper=${G5_AT%/*}/setopt.sh
-
-	mobile || return 2
-	other_lock_on && return 2
-	if [ "$PORT" = 5gmodem ] && [ -x "$helper" ]; then
-		"$helper" reconnect >/dev/null 2>&1 || return 1
-	else
-		ifup "$M_IFC" || return 1
-	fi
-}
-
-fix_data() {
-	local t0 rc limit=20
-
-	now
-	t0=$NOW
-	while :; do
-		data_up && return 0
-		rc=$?
-		now
-		if [ $((NOW - t0)) -ge "$limit" ]; then
-			[ "$rc" = 2 ] && return 2
-			if [ "$limit" = 30 ]; then
-				log "still no data after reconnecting"
-				return 1
-			fi
-			log "no data after the lock change, reconnecting"
-			reconnect || return "$?"
-			now
-			t0=$NOW
-			limit=30
+		if ping -c 1 -W 2 -I "$M_DEV" 8.8.8.8 >/dev/null 2>&1; then
+			DATA_DETAIL=
+			return 0
 		fi
-		sleep 3
-	done
+		[ -n "$DATA_DETAIL" ] || DATA_DETAIL=no_web
+	fi
+	[ -n "$DATA_DETAIL" ] && return 1
+	DATA_DETAIL=no_tools
+	return 2
 }
 
 check_data() {
 	local ips addresses devices
 
-	if [ "$DATA_PORT" != "$PORT" ]; then
-		DATA_PORT= DATA_SEEN=0 DATA_UNMATCHED=0
-		STALE_SINCE=
-	fi
-	at_want 'AT+CGPADDR' '+CGPADDR:' 1 || { STALE_SINCE=; return 0; }
+	[ -z "$DATA_PORT" ] || [ "$DATA_PORT" = "$PORT" ] || reset_data
+	now
+	LAST_DATA=$NOW
+	at_want 'AT+CGPADDR' '+CGPADDR:' 1 || return 0
 	ips=$(printf '%s\n' "$AT_OUT" | awk -F, '
 		/\+CGPADDR:/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 != "0.0.0.0" { printf " %s ", $2 }')
-	# Even an explicit no-address response (0.0.0.0 or an empty context)
-	# rules out using an unrelated interface while ours is attaching.
+	# A missing or unmatched address cannot validate a different modem.
+	# Retain the last mapping only for detecting an explicit link-down.
 	DATA_PORT=$PORT DATA_UNMATCHED=1
-	if [ "$DATA_SEEN" != 1 ]; then
-		DATA_IFC= DATA_DEV=
-	fi
-	[ -n "$ips" ] || { STALE_SINCE=; return 0; }
-	addresses=$(ip -4 -o addr show 2>/dev/null) || { STALE_SINCE=; return 0; }
+	[ -n "$ips" ] || return 0
+	addresses=$(ip -4 -o addr show 2>/dev/null) || return 0
 	devices=$(printf '%s\n' "$addresses" | awk -v ips="$ips" '
 		{ sub(/\/.*/, "", $4); sub(/@.*/, "", $2) }
 		index(ips, " " $4 " ") { printf "%s ", $2 }')
-	if [ -n "$devices" ]; then
-		if mobile "$devices"; then
-			DATA_IFC=$M_IFC DATA_DEV=$M_DEV DATA_SEEN=1 DATA_UNMATCHED=0
-		else
-			# A known IP with no unique logical interface must not fall
-			# back to an unrelated modem while netifd is updating.
-			DATA_IFC= DATA_DEV= DATA_SEEN=0
-		fi
-		STALE_SINCE=
-		return 0
+	if [ -n "$devices" ] && mobile "$devices"; then
+		DATA_IFC=$M_IFC DATA_DEV=$M_DEV DATA_UNMATCHED=0
 	fi
-	# CA trials and post-switch checks must never initiate a stale-IP
-	# reconnect. Only the periodic check can repair the last matched link.
-	[ "$1" != map ] || return 0
-	[ "$DATA_SEEN" = 1 ] || return 0
-	now
-	[ -n "$STALE_SINCE" ] || STALE_SINCE=$NOW
-	[ $((NOW - STALE_SINCE)) -ge 20 ] || return 0
-	[ $((NOW - LAST_REDIAL)) -ge 120 ] || return 0
-	LAST_REDIAL=$NOW
-	STALE_SINCE=
-	reconnect && log "modem has a new address, reconnecting $M_IFC"
 	return 0
 }
 
@@ -1147,21 +1115,66 @@ wait_on() {
 }
 
 data_result() {
-	case "$1" in
-	0) DATA_STATE=up; SWITCH_RESULT=ok ;;
-	1) DATA_STATE=failed; SWITCH_RESULT=data_failed ;;
-	*) DATA_STATE=unknown; SWITCH_RESULT=data_unknown ;;
-	esac
 	now
 	LAST_DATA_TEST=$NOW
+	DATA_TEST_TIME=$(date +%s)
+	case "$1" in
+	0) DATA_STATE=up; DATA_SUCCESS_TIME=$DATA_TEST_TIME; DATA_DETAIL=; SWITCH_RESULT=ok ;;
+	1) DATA_STATE=failed; SWITCH_RESULT=data_failed ;;
+	3) DATA_STATE=down; SWITCH_RESULT=data_failed ;;
+	*) DATA_STATE=unknown; SWITCH_RESULT=data_unknown ;;
+	esac
 }
 
 verify_data() {
 	local rc=0
 
-	check_data map
-	fix_data || rc=$?
+	check_data
+	data_up || rc=$?
 	data_result "$rc"
+}
+
+can_test_data() {
+	[ -n "$PORT" ] && [ -z "$ROLLBACK" ] && [ ! -f "$TRIAL" ] || return 1
+	case "$S_ST" in lte|other) ;; *) return 1 ;; esac
+	case "$CA_SEARCH" in testing|restoring) return 1 ;; esac
+	case "$STATE" in
+	locked|off|other_radio|no_cells|no_list|recovery|unlisted_lock|list_change|wrong_cell|weak_signal) ;;
+	*) return 1 ;;
+	esac
+	! other_lock_on
+}
+
+# Handle the button in a separate tick so a request never initiates a
+# cell trial. Leave the file in place until the new status is visible.
+manual_data_test() {
+	local queued
+
+	[ -f "$RUN/test_internet" ] || return 1
+	read -r queued < "$RUN/test_internet"
+	case "$queued" in ''|*[!0-9]*) queued=-100 ;; esac
+	now
+	if [ "$queued" -gt "$NOW" ] || [ $((NOW - queued)) -ge 90 ]; then
+		rm -f "$RUN/test_internet"
+		return 1
+	fi
+	can_test_data || return 1
+	verify_data
+	write_monitored_status
+	rm -f "$RUN/test_internet"
+}
+
+refresh_data() {
+	local every=120
+
+	# Only retry inconclusive or disconnected checks. Opening LuCI alone
+	# must not generate external traffic on an untested connection.
+	[ -n "$DATA_STATE" ] && [ "$DATA_STATE" != up ] || return 0
+	watched && every=10
+	now
+	[ $((NOW - LAST_DATA_TEST)) -ge "$every" ] || return 0
+	can_test_data || return 0
+	verify_data
 }
 
 interrupt_trial() {
@@ -1483,7 +1496,18 @@ is_free() {
 }
 
 try_up() {
-	local i=$1 reason=$2
+	local i=$1 reason=$2 upgraded
+
+	# The ordinary priority probe also runs on a healthy unlisted cell.
+	# Respect one probe interval after upgrade, even across service restarts.
+	if [ -f "$RUN/pause_search" ] && [ "$S_ST" = lte ] && strong &&
+	   read -r upgraded < "$RUN/pause_search"; then
+		now
+		case "$upgraded" in
+		''|*[!0-9]*) ;;
+		*) [ $((NOW - upgraded)) -ge "$PROBE_EVERY" ] || return 0 ;;
+		esac
+	fi
 
 	if ! is_free; then
 		[ "$PENDING" = "$i" ] || log "cell $i wanted, waiting for $PROTECT to finish"
@@ -1581,6 +1605,7 @@ search_ca() {
 		return
 	fi
 	if [ -f "$RUN/restart_search" ]; then
+		rm -f "$RUN/pause_search"
 		reset_search
 	fi
 	# Loss recovery can change TARGET during the same pass.
@@ -1598,6 +1623,12 @@ search_ca() {
 		else
 			CA_SCANS=-1
 		fi
+	fi
+	# Continue observations but avoid replaying a disruptive CA pass
+	# simply because the package was upgraded.
+	if [ -f "$RUN/pause_search" ]; then
+		CA_SEARCH=paused
+		return 0
 	fi
 	# A later scan may reveal a previously unheard alternative. Keep the
 	# same visited set and reopen only on a fresh scan, never on a timer tick.
@@ -1737,11 +1768,10 @@ write_status() {
 		echo "port_mode=${PORT_MODE:-auto}"
 		echo "serving=$S_ST"
 		echo "signal_time=$SIGNAL_TIME"
-		if [ "$DATA_UNMATCHED" = 1 ] && [ "$DATA_STATE" = up ]; then
-			echo 'data=unknown'
-		else
-			echo "data=$DATA_STATE"
-		fi
+		echo "data=$DATA_STATE"
+		echo "data_detail=$DATA_DETAIL"
+		echo "data_test_time=$DATA_TEST_TIME"
+		echo "data_success_time=$DATA_SUCCESS_TIME"
 		echo "pci=$S_PCI"
 		echo "earfcn=$S_EAR"
 		echo "band=$S_BAND"
@@ -1890,8 +1920,7 @@ tick_on() {
 			return
 		fi
 		STATE=other_lock
-		STALE_SINCE=
-		DATA_SEEN=0
+		reset_data
 		phone_state
 		return
 	fi
@@ -1933,12 +1962,9 @@ tick_on() {
 		startup_target || { STATE=lock_unknown; return; }
 	fi
 	if [ $((NOW - LAST_DATA)) -ge 30 ]; then
-		LAST_DATA=$NOW
 		check_data
-		if [ "$DATA_STATE" != up ] && [ -n "$DATA_STATE" ] && [ $((NOW - LAST_DATA_TEST)) -ge 120 ]; then
-			rc=0
-			data_up || rc=$?
-			data_result "$rc"
+		if [ "$DATA_UNMATCHED" = 1 ] && [ "$DATA_STATE" = up ]; then
+			DATA_STATE=unknown DATA_DETAIL=address
 		fi
 	fi
 
@@ -2037,6 +2063,8 @@ watched() {
 }
 
 calm_sleep() {
+	local delay=$INTERVAL
+
 	now
 	if [ "$STATE" = locked ] && [ "$PENDING" = 0 ]; then
 		[ "$CALM_SINCE" -gt 0 ] || CALM_SINCE=$NOW
@@ -2044,10 +2072,12 @@ calm_sleep() {
 		CALM_SINCE=0
 	fi
 	if [ "$CALM_SINCE" -gt 0 ] && [ $((NOW - CALM_SINCE)) -ge 60 ] && [ "$INTERVAL" -lt 15 ]; then
-		sleep 15
-	else
-		sleep "$INTERVAL"
+		delay=15
 	fi
+	if [ -n "$DATA_STATE" ] && [ "$DATA_STATE" != up ] && watched; then
+		[ "$delay" -le 10 ] || delay=10
+	fi
+	sleep "$delay"
 }
 
 release() {
@@ -2114,16 +2144,21 @@ main() {
 			write_status
 			if [ "$AT_FAILS" -ge 3 ]; then
 				PORT= SIGNAL_TIME= OP_KEY= OP_NAME=
-				DATA_PORT= DATA_STATE= DATA_UNMATCHED=0 DATA_SEEN=0 STALE_SINCE=
+				reset_data
 			fi
 			sleep $((INTERVAL * AT_FAILS > 30 ? 30 : INTERVAL * AT_FAILS))
 			continue
 		fi
 
+		if manual_data_test; then
+			sleep 1
+			continue
+		fi
 		now
 		if [ "$ENABLED" = 1 ]; then
 			DETAIL=
 			tick_on
+			refresh_data
 			write_monitored_status
 			calm_sleep
 		else
@@ -2136,6 +2171,7 @@ main() {
 			if [ -f "$ORIG" ] && is_free; then
 				turn_off
 			fi
+			refresh_data
 			write_monitored_status
 			sleep 10
 		fi

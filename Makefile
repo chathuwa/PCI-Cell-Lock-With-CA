@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=auto-pci-cell-ca
-PKG_VERSION:=0.9.1
+PKG_VERSION:=0.9.2
 PKG_RELEASE:=1
 PKG_LICENSE:=GPL-2.0-only
 PKG_MAINTAINER:=perz3us
@@ -40,13 +40,19 @@ endef
 
 define Package/auto-pci-cell-ca/postinst
 #!/bin/sh
-[ -n "$$IPKG_INSTROOT" ] || {
-	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
-	/etc/init.d/rpcd reload
-	/etc/init.d/auto-pci-cell-ca enable
-	/etc/init.d/auto-pci-cell-ca restart
-	/sbin/reload_config
-}
+[ -z "$$IPKG_INSTROOT" ] || exit 0
+service=/etc/init.d/auto-pci-cell-ca
+if [ "$$PKG_UPGRADE" = 1 ] || [ "$$1" = upgrade ]; then
+	mkdir -p /var/run/auto-pci-cell-ca && cut -d. -f1 /proc/uptime > /var/run/auto-pci-cell-ca/pause_search || exit 1
+elif ! "$$service" enabled; then
+	"$$service" enable || exit 1
+fi
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+/etc/init.d/rpcd reload
+# The APK wrapper may already have started the service.
+if "$$service" enabled && ! "$$service" running; then
+	"$$service" start || exit 1
+fi
 exit 0
 endef
 

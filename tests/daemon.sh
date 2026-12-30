@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run from the project root. Exercise the daemon with a simulated modem and clock.
 dir=$(mktemp -d) || exit 1
-trap 'rm -f "$dir/defs" "$dir/phone" "$dir/status" "$dir/history" "$dir/original" "$dir/original.modem" "$dir/peer" "$dir/wanted" "$dir/restart_search" "$dir/ca_trial" "$dir"/peak-*; rmdir "$dir"' EXIT
+trap 'rm -f "$dir/defs" "$dir/phone" "$dir/status" "$dir/history" "$dir/original" "$dir/original.modem" "$dir/peer" "$dir/wanted" "$dir/restart_search" "$dir/test_internet" "$dir/pause_search" "$dir/ca_trial" "$dir"/peak-*; rmdir "$dir"' EXIT
 sed '/^case "\$1" in$/,$d' files/auto-pci-cell > "$dir/defs" || exit 1
 APC_RUN="$dir" APC_DATA="$dir" APC_FXS_STATE="$dir/phone" APC_RJ11_STATE="$dir/none"
 APC_PEER_ORIG="$dir/peer"
@@ -21,7 +21,6 @@ uci() {
 	*) return 1 ;;
 	esac
 }
-fix_data() { return "$data_rc"; }
 data_up() { return "$data_rc"; }
 at() {
 	AT_OUT=
@@ -176,10 +175,97 @@ delayed_data() {
 	data_rc=2
 	go_cell 1 cell_returned
 	expect "$DATA_STATE" unknown
-	data_up() { return 0; }
-	clock=$((clock + 120))
+	data_rc=0
+	clock=$((clock + 119))
+	refresh_data
+	expect "$DATA_STATE" unknown
+	clock=$((clock + 1))
 	tick_on
+	refresh_data
 	expect "$DATA_STATE" up
+	data_rc=1
+	verify_data
+	echo "$clock" > "$WANTED"
+	data_rc=0
+	clock=$((clock + 9))
+	refresh_data
+	expect "$DATA_STATE" failed
+	clock=$((clock + 1))
+	refresh_data
+	expect "$DATA_STATE" up
+}
+
+manual_check() {
+	reachable=$lock
+	read_serving
+	STATE=off ENABLED=0
+	date() { echo "$clock"; }
+	echo "$clock" > "$WANTED"
+	echo "$clock" > "$RUN/test_internet"
+	data_up() { [ -f "$RUN/test_internet" ] || exit 1; return "$data_rc"; }
+	manual_data_test || return 1
+	expect "$(grep '^data_success_time=' "$STATUS")" data_success_time=1000
+	expect "$(grep '^data=' "$STATUS")" data=up
+	if manual_data_test; then return 1; fi
+	clock=1010 data_rc=1
+	echo "$clock" > "$RUN/test_internet"
+	manual_data_test || return 1
+	expect "$(grep '^data=' "$STATUS")" data=failed
+	expect "$(grep '^data_success_time=' "$STATUS")" data_success_time=1000
+	expect "$(grep '^data_test_time=' "$STATUS")" data_test_time=1010
+	expect "$writes/$lock" '0/1,400,175'
+	pause_for_peer
+	expect "$DATA_STATE/$DATA_DETAIL/$DATA_SUCCESS_TIME/$DATA_TEST_TIME" '///'
+}
+
+test_guards() {
+	STATE=locked S_ST=lte
+	data_up() { exit 1; }
+	for t in bad 910 1001; do
+		echo "$t" > "$RUN/test_internet"
+		if manual_data_test || [ -f "$RUN/test_internet" ]; then return 1; fi
+	done
+	echo "$clock" > "$RUN/test_internet"
+	paused=1
+	if manual_data_test; then return 1; fi
+	paused=0 peer=1
+	if manual_data_test; then return 1; fi
+	peer=0
+	: > "$TRIAL"
+	if manual_data_test; then return 1; fi
+	rm -f "$TRIAL"
+	CA_SEARCH=restoring
+	if manual_data_test; then return 1; fi
+	expect "$writes" 0
+}
+
+upgrade_priority() {
+	search_setup
+	lock=0 STARTED=0
+	echo "$clock" > "$RUN/pause_search"
+	search_tick 0; search_tick 30; search_tick 235
+	expect "$lock/$writes" 0/0
+	search_tick 35
+	expect "$lock/$writes" '1,1725,240/1'
+	# A genuinely lost primary still triggers ordinary recovery.
+	clock=$((clock + 1))
+	echo "$clock" > "$RUN/pause_search"
+	second=missing
+	search_tick 0; search_tick 10
+	expect "$lock/$writes" '1,525,252/2'
+}
+
+upgrade_pause() {
+	search_setup
+	: > "$RUN/pause_search"
+	search_tick 0; search_tick 30; search_tick 300
+	expect "$CA_SEARCH/$writes/$CA_COUNT" paused/0/3
+	expect "$(grep '^ca_search=' "$STATUS")" ca_search=paused
+	expect "$(grep '^cell_2=' "$STATUS")" 'cell_2=240,1725,available,0,0,'
+	: > "$RUN/restart_search"
+	search_tick 0; search_tick 30
+	expect "$CA_SEARCH/$writes/$TARGET" met/1/2
+	[ ! -f "$RUN/pause_search" ]
 }
 
 foreign_lock() {
@@ -1256,7 +1342,7 @@ ca_ranking() {
 
 failed=0
 for test in backup_failure fallback retry_rollback existing_backup empty_list empty_reply delayed_data \
-	pause_during_switch cancel_stale_move \
+	manual_check test_guards upgrade_pause upgrade_priority pause_during_switch cancel_stale_move \
 	foreign_lock manual_unlock no_backup_release invalid_backup modem_owner trial_ownership \
 	weak_call idle_snapshot observation_window search_late_cell search_late_guards search_secondary_fallback \
 	call_states phone_grace switch_history disabled firmware_pause peer_pause peer_handoff peer_removed single_failure schedules \
@@ -1265,7 +1351,7 @@ for test in backup_failure fallback retry_rollback existing_backup empty_list em
 	ca_settings ca_target_preference ca_probe_and_loss ca_ranking cell_observations search_from_first search_once \
 	search_guards search_data_failure search_minimum search_skip search_active_secondary \
 	search_interrupted search_peer_change search_delayed_rollback; do
-	rm -f "$ORIG" "$ORIG.modem" "$APC_PEER_ORIG" "$FXS_STATE" "$HISTORY" "$STATUS" "$WANTED" "$RUN/restart_search" "$RUN/ca_trial" "$dir"/peak-*
+	rm -f "$ORIG" "$ORIG.modem" "$APC_PEER_ORIG" "$FXS_STATE" "$HISTORY" "$STATUS" "$WANTED" "$RUN/restart_search" "$RUN/ca_trial" "$RUN/test_internet" "$RUN/pause_search" "$dir"/peak-*
 	if ( "$test" ); then
 		echo "ok $test"
 	else

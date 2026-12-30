@@ -7,12 +7,13 @@
 'require uci';
 
 var PKG = 'auto-pci-cell-ca';
-var VERSION = '0.9.1';
+var VERSION = '0.9.2';
 var callStatus = rpc.declare({ object: PKG, method: 'status', expect: {} });
 var callPorts = rpc.declare({ object: PKG, method: 'ports', expect: { ports: [] } });
 var callTest = rpc.declare({ object: PKG, method: 'test_port', params: [ 'port' ], expect: {} });
 var callClear = rpc.declare({ object: PKG, method: 'clear_history', expect: {} });
 var callRestartSearch = rpc.declare({ object: PKG, method: 'restart_search', expect: {} });
+var callTestInternet = rpc.declare({ object: PKG, method: 'test_internet', expect: {} });
 
 var REPO = 'https://github.com/chathuwa/PCI-Cell-Lock-With-CA';
 
@@ -33,6 +34,11 @@ var CSS = '\
 .apcca-sub { margin-top:.3em; font-size:.88em; opacity:.8; font-variant-numeric:tabular-nums; }\
 .apcca-network { display:grid; grid-template-columns:minmax(18em, 1fr) minmax(0, 2fr); gap:1em 1.5em; align-items:center; margin-bottom:.75em; }\
 .apcca-network .apcca-sub { font-size:.95em; }\
+.apcca-internet { grid-column:1/-1; display:flex; align-items:center; flex-wrap:wrap; gap:.5em 1em; padding-top:.75em; border-top:1px solid var(--apcca-line); font-size:.9em; line-height:1.45; }\
+.apcca-internet > div { flex:1 1 27em; min-width:0; }\
+.apcca-internet .apcca-test-internet { max-width:100%; white-space:normal; }\
+.apcca-internet small { display:block; font-size:.95em; opacity:.8; }\
+@container apcca (max-width:30em) { .apcca-internet .apcca-test-internet { width:100%; } }\
 .apcca-radios { min-width:0; }\
 .apcca-radio { display:grid; grid-template-columns:1.45fr repeat(4,1fr); align-items:center; gap:.75em; padding-left:1.5em; border-left:1px solid var(--apcca-line); font-variant-numeric:tabular-nums; }\
 .apcca-radio + .apcca-radio { margin-top:1em; }\
@@ -163,15 +169,24 @@ var STATES = {
 };
 
 var DATA_CHECKS = {
-	up: [ _('Data working'), 'ok' ],
-	failed: [ _('Data failed'), 'bad' ],
-	unknown: [ _('Data unverified'), 'warn' ]
+	up: [ _('Mobile data reachable'), 'ok' ],
+	failed: [ _('Verification failed'), 'warn' ],
+	unknown: [ _('Verification failed'), 'warn' ],
+	down: [ _('Disconnected'), 'bad' ]
+};
+
+var DATA_DETAILS = {
+	no_web: _('Ping did not respond. Install curl to enable web checks.'),
+	no_tools: _('Install curl or ping to test the mobile link.'),
+	no_device: _('No mobile interface was identified. Check the modem connection.'),
+	address: _('The modem address is missing or does not match the mobile interface. Check the IP settings.'),
+	probes: _('The test endpoints did not respond. Check routing and firewall rules, then retry.')
 };
 
 var RESULTS = {
 	ok: [ _('Done'), 'ok' ],
 	failed: [ _('Failed'), 'bad' ],
-	data_failed: [ _('Switched, data failed'), 'bad' ],
+	data_failed: [ _('Switched, verification failed'), 'warn' ],
 	data_unknown: [ _('Switched, data unverified'), 'warn' ]
 };
 
@@ -180,7 +195,7 @@ var CA_RESULTS = {
 	failed: [ _('Could not lock'), 'bad' ],
 	ca_miss: [ _('Target not reached'), 'warn' ],
 	ca_unknown: [ _('CA reading unavailable'), 'warn' ],
-	ca_data: [ _('Data failed or unverified'), 'warn' ]
+	ca_data: [ _('Mobile data unverified'), 'warn' ]
 };
 
 var CA_ERRORS = {
@@ -197,6 +212,7 @@ var CA_SEARCH = {
 	protected: _('Waiting for calls or SMS to finish'),
 	testing: _('Testing primary cell'),
 	complete: _('Pass complete. No reachable cell met the target'),
+	paused: _('Search paused after upgrade. No new cell attempts are scheduled.'),
 	interrupted: _('Stopped because the modem lock changed during a trial'),
 	no_candidates: _('No other eligible listed cells are nearby'),
 	met: _('Stopped after reaching the target'),
@@ -339,7 +355,81 @@ function signalRow(s, nr, dual) {
 	return E('div', { 'class': 'apcca-radio' }, fields);
 }
 
-function renderNetwork(s) {
+function testInternet(ev, map, status) {
+	if (map._apccaTest || status.data_pending == '1')
+		return;
+	// Polling replaces the button. Keep the request on this view's form
+	// until a fresh snapshot shows the queue or a completed test.
+	var request = map._apccaTest = { button: ev.currentTarget, before: status.data_test_time, posting: true };
+	request.button.disabled = true;
+	request.button.textContent = _('Requesting test…');
+	return callTestInternet().then(function(reply) {
+		if (!reply || reply.result != 'ok')
+			throw new Error(_('Wait for a fresh mobile reading and try again.'));
+		request.posting = false;
+		request.expires = Date.now() + 90000;
+		request.button.textContent = _('Test queued');
+	}).catch(function(e) {
+		map._apccaTest = null;
+		if (!request.pending) {
+			request.button.disabled = false;
+			request.button.textContent = _('Test internet');
+		}
+		ui.addNotification(null, E('p', {}, _('Could not queue the internet test.') + ' ' + e.message), 'warning');
+	});
+}
+
+function dataTime(value) {
+	var date = new Date(+value * 1000);
+	return /^[1-9]\d*$/.test(value) && isFinite(date.getTime()) ? date.toLocaleString() : '';
+}
+
+function renderInternet(s, map) {
+	if (!s.running)
+		return '';
+	var canTest = !map.readonly && s.port && (s.serving == 'lte' || s.serving == 'other') &&
+		['locked', 'off', 'other_radio', 'no_cells', 'no_list', 'recovery', 'unlisted_lock', 'list_change', 'wrong_cell', 'weak_signal'].includes(s.state) &&
+		s.ca_search != 'testing' && s.ca_search != 'restoring';
+	var success = dataTime(s.data_success_time), attempt = dataTime(s.data_test_time);
+	var request = map._apccaTest, pending = s.data_pending == '1';
+	var button = '', details = [], reason = DATA_DETAILS[s.data_detail];
+
+	if (request) {
+		request.pending = pending;
+		if (!request.posting && (pending || request.before != s.data_test_time || Date.now() >= request.expires))
+			request = map._apccaTest = null;
+	}
+	if (canTest) {
+		button = E('button', {
+			'class': 'btn cbi-button apcca-test-internet',
+			'type': 'button',
+			'disabled': pending || request ? '' : null,
+			'click': function(ev) { return testInternet(ev, map, s); }
+		}, pending ? _('Test queued') : request ? (request.posting ? _('Requesting test…') : _('Test queued')) : _('Test internet'));
+		if (request)
+			request.button = button;
+	}
+	if ((s.data == 'failed' || s.data == 'unknown') && typeof reason == 'string')
+		details.push(E('strong', {}, reason));
+	if (success)
+		details.push(_('Last success') + ' ' + success);
+	if (attempt && attempt != success)
+		details.push(_('Last attempt') + ' ' + attempt);
+	if (!button && !details.length && !DATA_CHECKS[s.data])
+		return '';
+
+	return E('div', { 'class': 'apcca-internet' }, [
+		E('div', {}, [
+			E('div', { 'aria-live': 'polite' }, details.map(function(item, index) {
+				return E('span', {}, [ index ? ' · ' : '', item ]);
+			})),
+			E('small', {}, _('This test checks the mobile link. Check PassWall separately to confirm proxy access.'))
+		]),
+		button
+	]);
+}
+
+function renderNetwork(s, map) {
 	var live = s.running && s.state != 'switching' && (s.serving == 'lte' || s.serving == 'other');
 	var nr = live && /^[1-9]\d{0,2}$/.test(s.nr_band) ? s.nr_band : '';
 	var code = /^\d{3}$/.test(s.mcc) && /^\d{2,3}$/.test(s.mnc) ? s.mcc + '-' + s.mnc : '';
@@ -362,7 +452,8 @@ function renderNetwork(s) {
 				_('Operator') + ' · ', operator || code || '—', operator && code ? ' (' + code + ')' : ''
 			]) : ''
 		]),
-		E('div', { 'class': 'apcca-radios' }, radios)
+		E('div', { 'class': 'apcca-radios' }, radios),
+		renderInternet(s, map)
 	]);
 }
 
@@ -437,11 +528,13 @@ function renderCASearch(s, map, count) {
 	    (s.state != 'locked' && state != 'testing' && state != 'restoring'))
 		return '';
 
-	var stopped = state == 'complete' || state == 'no_candidates' || state == 'met' || state == 'interrupted';
+	var stopped = state == 'complete' || state == 'no_candidates' || state == 'met' || state == 'interrupted' || state == 'paused';
 	var below = count != null && count < target;
 	var canRestart = stopped && below && s.state == 'locked' && !map.readonly;
 	if (state == 'met' && below)
 		message = _('Stopped when the target was reached earlier');
+	if (state == 'paused' && canRestart)
+		message = _('Search paused after upgrade. Choose Search again to try other cells.');
 	if (state == 'waiting' && +s.ca_wait > 0)
 		message = _('Next try in') + ' ' + s.ca_wait + ' s';
 	if (s.ca_next && !stopped && state != 'restoring')
@@ -687,7 +780,7 @@ function renderAll(s, map) {
 			content.push(E('p', { 'class': 'apcca-warn' }, _('The saved lock is protected. Reconnect the original modem and check its AT port.')));
 		if (s.state == 'backup_unbound')
 			content.push(E('p', { 'class': 'apcca-warn' }, _('An older backup has no modem identity. Only after confirming that it belongs to this modem, run /usr/sbin/auto-pci-ca bind-backup on the router.')));
-		content.push(renderNetwork(s), renderCards(s), renderCA(s, map));
+		content.push(renderNetwork(s, map), renderCards(s), renderCA(s, map));
 	}
 
 	content.push(E('div', { 'class': 'apcca-title' }, _('Cells')), renderCells(s));

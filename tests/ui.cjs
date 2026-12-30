@@ -10,9 +10,9 @@ const pkgName = 'auto-pci-cell-ca';
 class ListValue {}
 
 // Run the real LuCI view with a small form, DOM and staged UCI store.
-async function render(status = {}, rows = [], { readonly = false, restart = () => ({ result: 'ok' }) } = {}) {
+async function render(status = {}, rows = [], { readonly = false, restart = () => ({ result: 'ok' }), internet = () => ({ result: 'ok' }) } = {}) {
 	const options = {}, inputs = {}, calls = {}, requests = [], notifications = [];
-	let applied = false;
+	let applied = false, poll;
 	const uci = {
 		load(pkg) { assert.equal(pkg, pkgName); },
 		sections(pkg, type) { assert.equal(pkg, pkgName); return type === 'cell' ? rows : []; },
@@ -57,17 +57,25 @@ async function render(status = {}, rows = [], { readonly = false, restart = () =
 			return async (...args) => {
 				requests.push([method, ...args]);
 				if (method === 'restart_search') return restart();
-				return method === 'ports' ? [] : { running: true, ...status };
+				if (method === 'test_internet') return internet();
+				return method === 'ports' ? [] : { running: true, port: 'qmodem', ...status };
 			};
 		}
 	};
 	const view = loadView(x => x, rpc, { extend: x => x }, uci, ui, E,
-		{ Map: FormMap, DynamicList, ListValue }, { add() {} }, { resolveDefault: x => x });
+		{ Map: FormMap, DynamicList, ListValue }, { add(callback) { poll = callback; } }, { resolveDefault: x => x });
 	const page = await view.render(await view.load());
 	const contents = el => Array.isArray(el) ? el.flatMap(contents)
 		: el?.tag ? [el, ...contents(el.body)] : [el];
-	const nodes = contents(page.body[1]);
+	const box = page.body[1], nodes = contents(box);
+	Object.defineProperty(box, 'firstChild', { get: () => box.body[0] });
+	box.removeChild = () => box.body.shift();
+	box.appendChild = el => box.body.push(el);
 	return {
+		refresh: async changes => { Object.assign(status, changes); await poll(); },
+		get internet() { return contents(box).find(el => el?.tag === 'button' && el.attrs.class.includes('apcca-test-internet')); },
+		get summary() { return contents(box).filter(el => typeof el === 'string').join(' '); },
+		pills: nodes.filter(el => el?.attrs?.class?.startsWith('apcca-pill ')),
 		network: contents(nodes.find(el => el?.attrs?.class?.split(' ').includes('apcca-network')))
 			.filter(el => typeof el === 'string' && el).join(' '),
 		calls, requests, notifications, styles: page.body[0].body,
@@ -100,8 +108,8 @@ test('the CA menu, settings, view, RPC calls and permissions are independent of 
 	const page = await render();
 	assert.equal(page.heading, entry.title);
 	assert.match(page.footer, /LuCI v\d+\.\d+\.\d+\b/);
-	assert.deepEqual(page.calls, { status: pkgName, ports: pkgName, test_port: pkgName, clear_history: pkgName, restart_search: pkgName });
-	for (const [access, methods] of [['read', ['status', 'ports', 'test_port']], ['write', ['clear_history', 'restart_search']]]) {
+	assert.deepEqual(page.calls, { status: pkgName, ports: pkgName, test_port: pkgName, clear_history: pkgName, restart_search: pkgName, test_internet: pkgName });
+	for (const [access, methods] of [['read', ['status', 'ports', 'test_port']], ['write', ['clear_history', 'restart_search', 'test_internet']]]) {
 		const rule = acl[grant][access];
 		assert.deepEqual(rule.uci, [pkgName]);
 		assert.deepEqual(rule.ubus, { [pkgName]: methods });
@@ -218,10 +226,86 @@ test('lock states are explained without claiming an open lock', async () => {
 	}
 });
 
-test('last data check distinguishes verified, failed and unverified connectivity', async () => {
-	for (const [data, expected] of [['up', /data.*working/i], ['failed', /data.*failed/i], ['unknown', /data.*unverified/i]])
-		assert.match((await render({ data })).text, expected);
-	assert.doesNotMatch((await render({ data: '' })).text, /data (working|failed|unverified)/i);
+test('the mobile badge reserves red for confirmed disconnection and never claims PassWall works', async () => {
+	for (const [data, label, color] of [
+		['up', 'Mobile data reachable', 'ok'], ['failed', 'Verification failed', 'warn'],
+		['unknown', 'Verification failed', 'warn'], ['down', 'Disconnected', 'bad']
+	]) {
+		const page = await render({ state: 'locked', serving: 'lte', data });
+		assert.equal(page.pills.find(el => el.body.endsWith(label))?.attrs.class, 'apcca-pill ' + color);
+		assert.match(page.text, /mobile link.*PassWall/i);
+		assert.doesNotMatch(page.text, /Data working|Data failed|Internet working/);
+	}
+	for (const status of [{ data: '' }, { running: false, data: 'up' }, { state: 'peer_lock', data: 'up' }])
+		assert.doesNotMatch((await render(status)).text, /Mobile data reachable|Verification failed|Disconnected/);
+});
+
+test('the mobile test shows the last success separately from a later failed attempt', async () => {
+	const old = 1700000000, last = old + 120;
+	for (const [data_detail, reason] of [
+		['no_web', /curl/i], ['no_tools', /curl.*ping/i], ['no_device', /mobile interface/i],
+		['address', /address/i], ['probes', /probe|respond/i]
+	]) {
+		const page = await render({ state: 'locked', serving: 'lte', data: 'unknown', data_detail,
+			data_success_time: String(old), data_test_time: String(last) });
+		assert.match(page.text, reason);
+		assert.ok(page.text.includes('Last success ' + new Date(old * 1000).toLocaleString()));
+		assert.ok(page.text.includes('Last attempt ' + new Date(last * 1000).toLocaleString()));
+		assert.doesNotMatch(page.text, /Disconnected/);
+	}
+	for (const data_success_time of ['0', '-1', '', 'bad', '1e100']) {
+		const page = await render({ state: 'locked', serving: 'lte', data: 'up', data_detail: 'no_device', data_success_time });
+		assert.doesNotMatch(page.text, /Invalid Date|Last success|mobile interface/i);
+	}
+});
+
+test('Test internet requires write access and a usable mobile connection with no lock conflict', async () => {
+	const base = { state: 'locked', serving: 'lte' };
+	for (const state of ['locked', 'off', 'other_radio', 'no_cells', 'no_list', 'recovery', 'unlisted_lock', 'list_change', 'wrong_cell', 'weak_signal']) {
+		const page = await render({ state, serving: state === 'other_radio' ? 'other' : 'lte' });
+		assert.equal(page.internet.body, 'Test internet');
+		assert.equal(page.internet.attrs.type, 'button');
+	}
+	for (const state of ['switching', 'peer_lock', 'other_lock', 'lock_unknown', 'lock_conflict', 'modem_mismatch', 'backup_unbound', 'starting', 'no_modem', 'no_answer', 'signal_lost'])
+		assert.equal((await render({ ...base, state })).internet, undefined);
+	for (const changes of [{ running: false }, { port: '' }, { serving: 'err' }, { serving: 'idle' }, { serving: 'none' }, { ca_search: 'testing' }, { ca_search: 'restoring' }])
+		assert.equal((await render({ ...base, ...changes })).internet, undefined);
+	assert.equal((await render(base, [], { readonly: true })).internet, undefined);
+});
+
+test('an internet test survives stale polls, queues once and resets after a result', async () => {
+	let accept;
+	const page = await render({ serving: 'lte', state: 'locked', data_test_time: '100' }, [],
+		{ internet: () => new Promise(resolve => { accept = resolve; }) });
+	const first = page.internet;
+	const sent = first.attrs.click({ currentTarget: first });
+	assert.equal(first.disabled, true);
+	await page.refresh({ data_pending: '0' });
+	assert.notEqual(page.internet.attrs.disabled, null);
+	await page.internet.attrs.click({ currentTarget: page.internet });
+	accept({ result: 'ok' });
+	await sent;
+	await page.refresh({ data_pending: '0' });
+	assert.match(page.summary, /Test queued/);
+	await page.refresh({ data_pending: '1' });
+	assert.notEqual(page.internet.attrs.disabled, null);
+	await page.internet.attrs.click({ currentTarget: page.internet });
+	assert.equal(page.requests.filter(([cmd]) => cmd === 'test_internet').length, 1);
+	assert.equal(page.applied(), false);
+	await page.refresh({ data_pending: '0', data: 'up', data_test_time: '115' });
+	assert.equal(page.internet.body, 'Test internet');
+	assert.equal(page.internet.attrs.disabled, null);
+	assert.match(page.summary, /Mobile data reachable/);
+});
+
+test('an internet test recovers from a declined RPC or a network error', async () => {
+	for (const internet of [() => ({ result: 'unavailable' }), () => { throw new Error('offline'); }]) {
+		const page = await render({ serving: 'lte', state: 'off' }, [], { internet });
+		await page.internet.attrs.click({ currentTarget: page.internet });
+		assert.equal(page.internet.disabled, false);
+		assert.equal(page.notifications[0][0], 'warning');
+		assert.match(page.notifications[0][1], /internet test/i);
+	}
 });
 
 const carriers = [
@@ -308,7 +392,7 @@ test('5G NSA keeps LTE aggregation and NR measurements separate, SA hides the LT
 test('app and CA badges can wrap independently of headings and bandwidth', async () => {
 	const page = await render({ ...aggregated, enabled: '1', state: 'locked', data: 'up', ca_target: '4' });
 	assert.deepEqual(page.badgeGroups, [
-		['ON', 'Locked', 'Last check · Data working'],
+		['ON', 'Locked', 'Last check · Mobile data reachable'],
 		['3CA active', 'Minimum 4CA · Below target']
 	]);
 	assert.match(page.text, /Total active bandwidth 45 MHz/);
@@ -426,7 +510,7 @@ test('the minimum column reports the best observed count for each primary separa
 test('the minimum column explains the latest cell trial even without a verified carrier count', async () => {
 	for (const [ca_result, expected] of [
 		['testing', /Checking/], ['failed', /Could not lock/], ['ca_unknown', /CA reading unavailable/],
-		['ca_data', /Data failed or unverified/], ['ca_miss', /Target not reached/], ['ok', /Target seen/]
+		['ca_data', /Mobile data unverified/], ['ca_miss', /Target not reached/], ['ok', /Target seen/]
 	]) {
 		const cells = [{ pci: '115', earfcn: '1650', state: 'available', ca_best: '0', ca_result }];
 		const page = await render({ ...aggregated, enabled: '1', ca_target: '4', cells });
@@ -526,8 +610,12 @@ test('search progress counts checked primary cells and explains late arrivals', 
 
 test('a stopped search can be restarted only below target with an active writable lock', async () => {
 	const stopped = { ...searching, ca_search: 'met' };
+	const paused = await render({ ...stopped, ca_search: 'paused', ca_target: '2' });
+	assert.match(paused.text, /Search paused after upgrade.*No new cell attempts are scheduled/);
+	assert.doesNotMatch(paused.text, /Search again/);
 	for (const [ca_search, expected] of [
 		['met', /stopped.*reached.*earlier/i], ['complete', /complete.*no reachable.*target/i],
+		['paused', /paused after upgrade.*Search again/i],
 		['no_candidates', /no other eligible.*nearby/i], ['interrupted', /stopped.*lock changed/i]
 	]) {
 		const page = await render({ ...stopped, ca_search });
@@ -565,7 +653,7 @@ test('Search again requests one pass without saving settings and handles decline
 test('CA search history distinguishes target, lock, reading and data outcomes', async () => {
 	for (const [result, expected] of [
 		['ok', /target reached/i], ['failed', /could not lock/i], ['ca_miss', /target not reached/i],
-		['ca_unknown', /CA reading unavailable/i], ['ca_data', /data failed or unverified/i]
+		['ca_unknown', /CA reading unavailable/i], ['ca_data', /mobile data unverified/i]
 	]) {
 		const history = [{ result, reason: 'ca_probe', from: '1/400', to: '2/500', secs: '3', time: '10' }];
 		const { text } = await render({ history });
@@ -576,8 +664,10 @@ test('CA search history distinguishes target, lock, reading and data outcomes', 
 });
 
 test('history distinguishes a failed lock from data checks after a switch', async () => {
-	for (const [result, expected] of [['data_unknown', /data unverified/i], ['data_failed', /data failed/i]]) {
+	for (const [result, expected] of [['data_unknown', /data unverified/i], ['data_failed', /verification failed/i]]) {
 		const history = [{ result, reason: 'probe', from: 'open', to: '1/500', secs: '3', time: '10' }];
-		assert.match((await render({ history })).text, expected);
+		const page = await render({ history });
+		assert.match(page.text, expected);
+		assert.equal(page.pills.find(el => expected.test(el.body))?.attrs.class, 'apcca-pill warn');
 	}
 });

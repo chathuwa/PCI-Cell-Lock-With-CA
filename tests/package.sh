@@ -108,12 +108,21 @@ done < "$box/paths"
 
 # The init service, daemon and RPC plugin must agree about the running app.
 (
-	. "$box/data/etc/init.d/auto-pci-cell-ca"
-	procd_open_instance() { :; }
+	sed "s|/var/run/|$box/init-run/|g" "$box/data/etc/init.d/auto-pci-cell-ca" > "$box/init"
+	. "$box/init"
+	unset PKG_UPGRADE
+	procd_open_instance() {
+		if [ "${PKG_UPGRADE:-0}" = 1 ]; then
+			test -f "$box/init-run/auto-pci-cell-ca/pause_search"
+		else
+			test ! -e "$box/init-run/auto-pci-cell-ca/pause_search"
+		fi
+	}
 	procd_close_instance() { :; }
 	procd_set_param() { echo "$*"; }
 	procd_add_reload_trigger() { echo "reload $*"; }
 	start_service
+	PKG_UPGRADE=1 start_service
 	service_triggers
 ) > "$box/params"
 grep -qx 'command /usr/sbin/auto-pci-ca' "$box/params"
@@ -152,7 +161,14 @@ grep -qx 'reload auto-pci-cell-ca' "$box/params"
 	json_close_object() { :; }
 	json_dump() { :; }
 	json_add_string() { echo "$1=$2"; }
+	UPTIME="$box/uptime"
+	echo '1000.01 14.1' > "$UPTIME"
+	echo 911 > "$RUN/test_internet"
 	status > "$box/export"
+	grep -qx data_pending=1 "$box/export" || { echo 'FAIL pending internet test missing'; exit 1; }
+	echo 910 > "$RUN/test_internet"
+	status > "$box/export"
+	if grep -qx data_pending=1 "$box/export"; then echo 'FAIL expired internet test still pending'; exit 1; fi
 	[ "$(grep -E '^(operator|mcc|mnc|nr_band)=' "$box/export")" = 'operator=Example Mobile
 mcc=413
 mnc=01
@@ -185,6 +201,92 @@ test ! -e "$box/run/restart_search"
 rm "$box/peer"
 rpc_call call restart_search | grep -q '"ok"' || fail 'failed to enqueue a new search'
 test -f "$box/run/restart_search"
+rm "$box/run/restart_search"
+printf 'enabled=1\nstate=locked\nca_target=4\nca_search=paused\n' > "$box/run/status"
+rpc_call call restart_search | grep -q '"ok"' || fail 'could not start a paused search'
+test -f "$box/run/restart_search"
+
+# Only a write grant may request a mobile check. The RPC must only enqueue
+# work for the daemon; stub out every modem, network and service operation.
+acl="$box/data/usr/share/rpcd/acl.d/luci-app-auto-pci-cell-ca.json"
+rpc_call list | grep -q '"test_internet": {}' || fail 'missing internet check RPC'
+if sed -n '/"read":/,/"write":/p' "$acl" | grep -q '"test_internet"'; then
+	fail 'read-only ACL permits internet tests'
+fi
+sed -n '/"write":/,$p' "$acl" | grep -q '"auto-pci-cell-ca".*"test_internet"' || fail 'write ACL lacks internet tests'
+internet_rpc() (
+	APC_RUN="$box/run" APC_PEER_ORIG="$box/peer" APC_UPTIME="$box/uptime"
+	pidof() { [ "$1" = auto-pci-ca ] && [ "$running" = 1 ]; }
+	uci() {
+		case "$*" in
+		'-q get pcilock.cfg.enabled') echo "$firmware" ;;
+		'-q get auto-pci-cell.main.enabled') echo 0 ;;
+		*) touch "$box/unexpected" ;;
+		esac
+	}
+	ubus() { touch "$box/unexpected"; return 1; }
+	ifup() { touch "$box/unexpected"; return 1; }
+	curl() { touch "$box/unexpected"; return 1; }
+	ping() { touch "$box/unexpected"; return 1; }
+	sms_tool() { touch "$box/unexpected"; return 1; }
+	sms_tool_q() { touch "$box/unexpected"; return 1; }
+	tom_modem() { touch "$box/unexpected"; return 1; }
+	mmcli() { touch "$box/unexpected"; return 1; }
+	set -- call test_internet
+	. "$box/plugin"
+)
+internet_status() {
+	printf 'enabled=%s\nstate=%s\nport=%s\nserving=%s\nca_search=%s\n' "$enabled" "$1" "$2" "$3" "${4:-}" > "$box/run/status"
+}
+refuse_internet() {
+	internet_rpc | grep -q '"unavailable"' || fail "internet check accepted $1"
+	test ! -e "$box/run/test_internet"
+}
+running=1 firmware=0 enabled=1
+for state in no_modem no_answer switching peer_lock other_lock lock_conflict lock_unknown modem_mismatch backup_unbound; do
+	internet_status "$state" qmodem lte
+	refuse_internet "$state"
+done
+for search in testing restoring; do
+	internet_status locked qmodem lte "$search"
+	refuse_internet "$search"
+done
+internet_status locked '' lte
+refuse_internet 'missing port'
+internet_status locked qmodem none
+refuse_internet 'missing service'
+internet_status locked qmodem lte
+touch "$box/run/ca_trial"
+refuse_internet 'active trial'
+rm "$box/run/ca_trial"
+touch "$box/peer"
+refuse_internet 'peer lock'
+rm "$box/peer"
+firmware=1
+refuse_internet 'firmware lock'
+firmware=0 running=0
+refuse_internet 'stopped service'
+running=1
+queued="$box/run/test_internet"
+internet_rpc | grep -q '"ok"' || fail 'failed to enqueue LTE check'
+printf '1000\n' > "$box/stamp"
+cmp "$box/stamp" "$queued"
+cmp "$box/stamp" "$box/run/wanted"
+echo '1089.96 59.7' > "$box/uptime"
+internet_rpc | grep -q '"unavailable"' || fail 'duplicate check accepted'
+cmp "$box/stamp" "$queued"
+echo '1090.01 59.8' > "$box/uptime"
+internet_rpc | grep -q '"ok"' || fail 'stale request blocked a new test'
+grep -qx 1090 "$queued"
+rm "$queued"
+enabled=0
+for serving in lte other; do
+	internet_status off qmodem "$serving"
+	internet_rpc | grep -q '"ok"' || fail "monitor-only $serving refused"
+	grep -qx 1090 "$queued"
+	rm "$queued"
+done
+test ! -e "$box/unexpected"
 
 # Simulate Auto Pci Cell taking control while a QModem command waits for the port.
 for program in daemon rpcd; do
@@ -248,8 +350,65 @@ sed -n '/^define Package\/auto-pci-cell-ca\/postinst$/,/^endef$/ {
 	p
 }' Makefile > "$box/apk-postinst"
 cmp "$box/apk-postinst" "$box/postinst"
-grep -qx '[[:space:]]*/etc/init.d/auto-pci-cell-ca enable' "$box/postinst" || fail 'did not enable CA service'
-grep -qx '[[:space:]]*/etc/init.d/auto-pci-cell-ca restart' "$box/postinst" || fail 'did not restart CA service'
+if grep -Eq '(^|[[:space:]/])reload_config([[:space:]]|$)' "$box/postinst"; then
+	fail 'custom post-install should not reload all router settings'
+fi
+# Run the matching APK/IPK post-install body with private cache, init and
+# run directories. APK's default_postinst can already have started the app.
+export mock="$box/install"
+mkdir -p "$mock/init.d" "$mock/cache/luci-modulecache"
+touch "$mock/cache/luci-indexcache.first"
+sed "s|/etc/init.d/|$mock/init.d/|g; s|/var/run/|$mock/run/|g; s|/tmp/luci-|$mock/cache/luci-|g; s|/sbin/reload_config|$mock/reload_config|g" \
+	"$box/postinst" > "$mock/postinst"
+cat > "$mock/init.d/auto-pci-cell-ca" <<'EOF'
+#!/bin/sh
+case "$1" in
+enabled|running) [ -f "$mock/$1" ]; exit $? ;;
+enable) touch "$mock/enabled" ;;
+start)
+	[ -f "$mock/enabled" ] && [ ! -e "$mock/running" ] || exit 1
+	if [ "$expect_pause" = 1 ] && [ ! -f "$mock/run/auto-pci-cell-ca/pause_search" ]; then
+		echo 'started before pausing' >> "$mock/actions"
+	fi
+	touch "$mock/running" ;;
+esac
+echo "$1" >> "$mock/actions"
+EOF
+cat > "$mock/init.d/rpcd" <<'EOF'
+#!/bin/sh
+echo "rpcd $1" >> "$mock/actions"
+EOF
+chmod +x "$mock/init.d/"*
+export IPKG_INSTROOT= PKG_UPGRADE=0 expect_pause=0
+pause="$mock/run/auto-pci-cell-ca/pause_search"
+: > "$mock/actions"
+IPKG_INSTROOT="$box/offline" PKG_UPGRADE=1 sh "$mock/postinst" upgrade
+[ ! -s "$mock/actions" ] && [ ! -e "$pause" ] && [ -f "$mock/cache/luci-indexcache.first" ] ||
+	fail 'offline installation changed runtime state'
+sh "$mock/postinst" configure
+[ "$(cat "$mock/actions")" = 'enable
+rpcd reload
+start' ] && [ ! -e "$pause" ] || fail 'fresh installation did not enable and start exactly once'
+test ! -e "$mock/cache/luci-indexcache.first"
+test ! -e "$mock/cache/luci-modulecache"
+: > "$mock/actions"
+sh "$mock/postinst" configure
+[ "$(cat "$mock/actions")" = 'rpcd reload' ] || fail 'duplicated fresh-install service start'
+expect_pause=1
+: > "$mock/actions"
+PKG_UPGRADE=1 sh "$mock/postinst"
+[ -f "$pause" ] && [ "$(cat "$mock/actions")" = 'rpcd reload' ] ||
+	fail 'upgrade should pause CA search without restarting a running instance'
+rm -f "$pause" "$mock/running"
+: > "$mock/actions"
+sh "$mock/postinst" upgrade
+[ -f "$pause" ] && [ "$(cat "$mock/actions")" = 'rpcd reload
+start' ] || fail 'opkg upgrade should pause before starting an enabled service'
+rm -f "$pause" "$mock/running" "$mock/enabled"
+: > "$mock/actions"
+PKG_UPGRADE=1 sh "$mock/postinst"
+[ -f "$pause" ] && [ "$(cat "$mock/actions")" = 'rpcd reload' ] &&
+	[ ! -f "$mock/enabled" ] && [ ! -f "$mock/running" ] || fail 'upgrade re-enabled a disabled service'
 sed -n '/^define Package\/auto-pci-cell-ca\/prerm$/,/^endef$/ {
 	/^define /d
 	/^endef$/d

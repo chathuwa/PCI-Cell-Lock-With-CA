@@ -5,6 +5,10 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
+	# APK's default post-upgrade may start us before our own hook runs.
+	if [ "${PKG_UPGRADE:-0}" = 1 ]; then
+		mkdir -p /var/run/auto-pci-cell-ca && cut -d. -f1 /proc/uptime > /var/run/auto-pci-cell-ca/pause_search || return 1
+	fi
 	procd_open_instance
 	procd_set_param command /usr/sbin/auto-pci-ca
 	procd_set_param file /etc/config/auto-pci-cell-ca

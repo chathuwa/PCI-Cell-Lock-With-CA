@@ -19,37 +19,37 @@ expect() {
 	fi
 }
 
-clock=1000 blocked=0 interfaces= calls= PORT=test
+clock=1000 interfaces= calls= PORT=test link=true
 now() { NOW=$clock; }
 sleep() { clock=$((clock + $1)); }
 log() { :; }
-uci() {
-	case "$3" in
-	pcilock.cfg.enabled) echo "$blocked" ;;
-	auto-pci-cell.main.enabled) echo "${peer:-0}" ;;
-	*) return 1 ;;
-	esac
-}
+uci() { echo 0; }
 ubus() {
 	local name IFS=' '
 	for name in $interfaces; do echo "network.interface.$name"; done
 }
 ifstatus() {
 	case "$1" in
-	first) echo wwan0 ;;
-	second) echo wwan1 ;;
-	lan) echo br-lan ;;
+	first) echo "wwan0 $link" ;;
+	second) echo "wwan1 $link" ;;
+	lan) echo 'br-lan true' ;;
 	esac
 }
-jsonfilter() { read -r value; echo "$value"; }
-ifup() { calls="${calls}$1 "; return "${ifup_rc:-0}"; }
+jsonfilter() {
+	IFS=' ' read -r dev up
+	case "$2" in
+	@.up) echo "$up" ;;
+	@.l3_device) echo "$dev" ;;
+	esac
+}
+ifup() { calls="${calls}$1 "; }
 at() { [ "$1" = 'AT+CGPADDR' ] || return 1; AT_OUT="+CGPADDR:1,$modem_ip"; }
 ip() {
 	echo '1: wwan0 inet 10.0.0.1/24'
 	echo '2: wwan1@usb0 inet 10.0.0.2/24'
 }
 
-has_curl=0 has_ping=1 ping_rc=1 curl_rc=1
+has_curl=0 has_ping=1 ping_rc=1 curl_rc=0
 command() {
 	case "$2" in
 	curl) [ "$has_curl" = 1 ] ;;
@@ -58,101 +58,84 @@ command() {
 	esac
 }
 ping() {
+	ping_count=$((ping_count + 1))
 	case " $* " in *" -I $wanted_dev "*) return "$ping_rc" ;; *) return 1 ;; esac
 }
 curl() {
+	local IFS=' '
+	[ "$1" = -q ] || return 1
 	case " $* " in *" --interface $wanted_dev "*) ;; *) return 1 ;; esac
-	# A timed-out transfer can still report a nonzero connection time.
-	case " $* " in *" -w "*) [ "$curl_rc" = 0 ] || echo 0.3 ;; esac
+	case " $* " in *" --max-time 3 "*) ;; *) return 1 ;; esac
+	case " $* " in
+	*" https://www.gstatic.com/generate_204 "*) echo "$google" ;;
+	*" http://cp.cloudflare.com/generate_204 "*) echo "$cloudflare" ;;
+	*) return 1 ;;
+	esac
 	return "$curl_rc"
 }
 
 interfaces=lan
-data_up; expect "$?" 2 'no mobile interface is unverified'
-fix_data; expect "$?" 2 'repair reports unverifiable connectivity'
-expect "$calls" '' 'no reconnect without a mobile interface'
+data_up; expect "$?/$DATA_DETAIL" 2/no_device 'no mobile interface is unverified'
 interfaces='lan first' wanted_dev=wwan0
-data_up; expect "$?" 1 'failed ping with no curl is a failed check'
+data_up; expect "$?/$DATA_DETAIL" 1/no_web 'blocked ICMP with no curl is inconclusive'
 ping_rc=0
-data_up; expect "$?" 0 'a single mobile interface works without curl'
+data_up; expect "$?/$DATA_DETAIL" 0/ 'a single mobile interface works without curl'
 has_ping=0
-data_up; expect "$?" 2 'no installed probe is unverified'
-has_curl=1 curl_rc=0 ping_rc=1
-data_up; expect "$?" 0 'a successful curl needs no minimum latency'
-curl_rc=28
-data_up; expect "$?" 1 'a timed-out curl does not count as success'
-
-has_curl=0 has_ping=1 ping_rc=0 interfaces='first second'
-data_up; expect "$?" 2 'two unmapped mobile interfaces are ambiguous'
-(
-	failures=0
-	# A different modem can be the only one up while ours is attaching.
-	interfaces=first wanted_dev=wwan0 modem_ip=10.0.0.3
-	for modem_ip in 0.0.0.0 '' 10.0.0.3; do
-		check_data map
-		data_up; expect "$?" 2 'a modem still attaching cannot use the sole remaining interface'
-	done
-	check_data
-	data_up; expect "$?" 2 'a known but unmatched address cannot validate another modem'
-	reconnect; expect "$?" 2 'a known but unmatched address cannot reconnect another modem'
-	expect "$calls" '' 'wrong modem remained untouched'
-	modem_ip=10.0.0.1
-	check_data
-	data_up; expect "$?" 0 'data verification resumes once the modem address matches'
-	modem_ip=10.0.0.3
-	check_data
-	data_up; expect "$?" 2 'a stale address is not proof of current connectivity'
-	[ "$failures" = 0 ]
-) || failures=$((failures+1))
-modem_ip=10.0.0.2 wanted_dev=wwan1
-check_data
-data_up; expect "$?" 0 'probe follows the matching modem IP on the second interface'
-modem_ip=10.0.0.3
-check_data
-clock=$((clock + 30))
-check_data
-expect "$calls" 'second ' 'stale IP reconnects only the previously matched interface'
-interfaces=first calls=
-data_up; expect "$?" 2 'a missing matched interface must not fall back to the other modem'
-modem_ip=10.0.0.2
-check_data
-data_up; expect "$?" 2 'a device with no corresponding logical interface stays unverified'
-reconnect
-expect "$calls" '' 'no reconnect of a different modem'
-
-interfaces='first second' blocked=1 ping_rc=1
-check_data
-modem_ip=10.0.0.3
-reconnect
-clock=$((clock + 200))
-check_data
-clock=$((clock + 30))
-check_data
-expect "$calls" '' 'firmware lock suppresses both reconnect paths'
-blocked=0 peer=1 calls=
-reconnect
-expect "$?" 2 'original Auto Pci Cell suppresses reconnect'
-expect "$calls" '' 'original Auto Pci Cell keeps control of the interface'
-peer=0 calls=
-modem_ip=10.0.0.2
-check_data
-fix_data; expect "$?" 1 'failed probes after reconnect must be reported'
-expect "$calls" 'second ' 'repair reconnects the matched interface once'
+data_up; expect "$?/$DATA_DETAIL" 2/no_tools 'no installed probe is unverified'
+has_curl=1 has_ping=1 ping_rc=1 ping_count=0 google=204 cloudflare=500
+data_up; expect "$?/$ping_count" 0/0 'HTTPS can verify browsing with blocked ping'
+google=302 cloudflare=204
+data_up; expect "$?/$ping_count" 0/0 'independent web endpoint works after a redirect'
+google=200 cloudflare=403
+data_up; expect "$?/$DATA_DETAIL/$ping_count" 1/probes/1 'captive portal and proxy errors do not count'
+google=204 cloudflare=204 curl_rc=28
+data_up; expect "$?" 1 'a timed-out transfer never counts even with HTTP 204'
 ping_rc=0
-fix_data; expect "$?" 0 'working connectivity passes the repair check'
-expect "$calls" 'second ' 'working connectivity needs no additional reconnect'
-ifup_rc=7 ping_rc=1
-fix_data; expect "$?" 1 'ifup errors yield a failed repair, regardless of exit code'
-ifup_rc=0
+data_up; expect "$?" 0 'ping can succeed after blocked web tests'
 
-PORT=5gmodem interfaces=first calls=
-blocked=1
-reconnect
-expect "$([ -f "$dir/helper" ] && echo yes)" '' 'firmware lock suppresses the 5G Modem helper'
-blocked=0
-reconnect
-expect "$(cat "$dir/helper" 2>/dev/null)" reconnect '5G Modem uses its own helper'
-expect "$calls" '' '5G Modem does not also call ifup'
+interfaces='first second'
+data_up; expect "$?" 2 'two unmapped mobile interfaces are ambiguous'
+interfaces=first
+for modem_ip in 0.0.0.0 '' 10.0.0.3; do
+	check_data
+	data_up; expect "$?/$DATA_DETAIL" 2/address 'an attaching modem cannot use the other interface'
+done
+modem_ip=10.0.0.1
+check_data
+data_up; expect "$?" 0 'verification resumes when the modem address matches'
+interfaces='first second' modem_ip=10.0.0.2 wanted_dev=wwan1
+check_data
+data_up; expect "$?" 0 'probe follows the matching modem address on the second interface'
+modem_ip=10.0.0.3
+check_data
+clock=$((clock + 30))
+check_data
+data_up; expect "$?" 2 'stale address is not proof of current connectivity'
+expect "$calls" '' 'stale IP leaves the interface alone'
+link=false
+verify_data
+expect "$DATA_STATE" down 'netifd confirms a previously mapped mobile interface is down'
+interfaces=first link=true
+data_up; expect "$?" 2 'no fallback to the other modem when matched interface disappears'
+modem_ip=10.0.0.2
+check_data
+data_up; expect "$?" 2 'a device with no matching logical interface stays unverified'
+interfaces='first second' ping_rc=1
+verify_data
+expect "$DATA_STATE/$SWITCH_RESULT" failed/data_failed 'failed probes are inconclusive'
+expect "$calls" '' 'failed probes cannot bring down the interface'
+ping_rc=0
+verify_data
+expect "$DATA_STATE/$SWITCH_RESULT" up/ok 'working data after a switch'
+PORT=5gmodem interfaces=first modem_ip=10.0.0.1 wanted_dev=wwan0 ping_rc=1
+verify_data
+expect "$DATA_STATE" failed '5G Modem probe failure'
+expect "$([ -f "$dir/helper" ] && echo yes)" '' '5G Modem reconnect helper never runs'
+expect "$calls" '' 'no network restart on any failure'
+if grep -Eq '(^|[[:space:]/])(ifup|ifdown|setopt\.sh)([[:space:]"]|$)' files/auto-pci-cell; then
+	echo 'FAIL mobile checks must leave network management to the router' >&2
+	exit 1
+fi
 
 [ "$failures" = 0 ] || exit 1
 echo 'Data checks passed'

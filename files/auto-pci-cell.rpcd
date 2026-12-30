@@ -3,6 +3,7 @@
 . /usr/share/libubox/jshn.sh
 
 RUN=${APC_RUN:-/var/run/auto-pci-cell-ca}
+UPTIME=${APC_UPTIME:-/proc/uptime}
 STATUS=$RUN/status
 HISTORY=$RUN/history
 G5_AT=/usr/share/5gmodem/atcmd.sh
@@ -12,6 +13,24 @@ PEER_INIT=/etc/init.d/auto-pci-cell
 
 peer_lock_on() {
 	[ -f "$PEER_ORIG" ] || { [ -f "$PEER_INIT" ] && [ "$(uci -q get auto-pci-cell.main.enabled)" = 1 ]; }
+}
+
+uptime_seconds() {
+	local seconds rest
+
+	read -r seconds rest < "$UPTIME" || return 1
+	seconds=${seconds%%.*}
+	case "$seconds" in ''|*[!0-9]*) return 1 ;; esac
+	echo "$seconds"
+}
+
+internet_pending() {
+	local queued
+
+	[ -n "$1" ] && [ -f "$RUN/test_internet" ] &&
+		read -r queued 2>/dev/null < "$RUN/test_internet" || return 1
+	case "$queued" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$queued" -le "$1" ] && [ "$queued" -gt $(($1 - 90)) ]
 }
 
 status_row() {
@@ -29,9 +48,10 @@ status_row() {
 }
 
 status() {
-	local k v tmp=/tmp/auto-pci-cell-ca.$$
+	local k v now tmp=/tmp/auto-pci-cell-ca.$$
 
-	mkdir -p "$RUN" && cut -d. -f1 /proc/uptime > "$RUN/wanted"
+	now=$(uptime_seconds) || now=
+	[ -n "$now" ] && mkdir -p "$RUN" && echo "$now" > "$RUN/wanted"
 
 	json_init
 	json_add_boolean running "$(pidof auto-pci-ca >/dev/null && echo 1 || echo 0)"
@@ -41,6 +61,7 @@ status() {
 	json_add_boolean g5 "$([ -x "$G5_AT" ] && echo 1 || echo 0)"
 	json_add_boolean managed "$([ -f "$ORIG" ] && echo 1 || echo 0)"
 	json_add_string original "$(cat "$ORIG" 2>/dev/null)"
+	internet_pending "$now" && json_add_string data_pending 1
 	json_add_array cells
 	json_close_array
 	json_add_array carriers
@@ -234,12 +255,50 @@ test_port() {
 	json_dump
 }
 
+queue_internet() {
+	local k v state= serving= port= search= now request="$RUN/test_internet"
+
+	[ -f "$STATUS" ] && pidof auto-pci-ca >/dev/null || return 1
+	peer_lock_on && return 1
+	[ "$(uci -q get pcilock.cfg.enabled)" != 1 ] && [ ! -f "$RUN/ca_trial" ] || return 1
+	# Read one atomic snapshot. Monitoring is useful with locking off too.
+	while IFS='=' read -r k v; do
+		case "$k" in
+		state) state=$v ;;
+		serving) serving=$v ;;
+		port) port=$v ;;
+		ca_search) search=$v ;;
+		esac
+	done < "$STATUS"
+	case "$state" in
+	locked|off|other_radio|no_cells|no_list|recovery|unlisted_lock|list_change|wrong_cell|weak_signal) ;;
+	*) return 1 ;;
+	esac
+	case "$search" in testing|restoring) return 1 ;; esac
+	case "$serving" in lte|other) ;; *) return 1 ;; esac
+	[ -n "$port" ] || return 1
+	now=$(uptime_seconds) || return 1
+	if [ -f "$request" ]; then
+		internet_pending "$now" && return 1
+		rm -f "$request" || return 1
+	fi
+	# Publish a complete timestamp without replacing a concurrent request.
+	# Only the daemon tests the mobile connection.
+	if echo "$now" > "$RUN/wanted" && echo "$now" > "$request.$$" &&
+	   ln "$request.$$" "$request" 2>/dev/null; then
+		rm -f "$request.$$"
+		return 0
+	fi
+	rm -f "$request.$$"
+	return 1
+}
+
 restart_search() {
 	# Only the daemon changes locks. A new pass uses all normal probe guards.
 	if [ -f "$STATUS" ] && ! peer_lock_on &&
 	   grep -qx 'enabled=1' "$STATUS" && grep -qx 'state=locked' "$STATUS" &&
 	   grep -qx 'ca_target=[234]' "$STATUS" &&
-	   grep -Eq '^ca_search=(complete|no_candidates|met|interrupted)$' "$STATUS" &&
+	   grep -Eq '^ca_search=(complete|no_candidates|met|interrupted|paused)$' "$STATUS" &&
 	   touch "$RUN/restart_search"; then
 		echo '{ "result": "ok" }'
 	else
@@ -249,7 +308,7 @@ restart_search() {
 
 case "$1" in
 list)
-	echo '{ "status": {}, "ports": {}, "test_port": { "port": "" }, "clear_history": {}, "restart_search": {} }'
+	echo '{ "status": {}, "ports": {}, "test_port": { "port": "" }, "clear_history": {}, "restart_search": {}, "test_internet": {} }'
 	;;
 call)
 	case "$2" in
@@ -257,6 +316,13 @@ call)
 	ports) ports ;;
 	test_port) test_port ;;
 	restart_search) restart_search ;;
+	test_internet)
+		if queue_internet; then
+			echo '{ "result": "ok" }'
+		else
+			echo '{ "result": "unavailable" }'
+		fi
+		;;
 	clear_history) [ -f "$HISTORY" ] && : > "$HISTORY"; echo '{ "result": "ok" }' ;;
 	esac
 	;;
