@@ -9,6 +9,8 @@ UPTIME=${APC_UPTIME:-/proc/uptime}
 FXS_STATE=${APC_FXS_STATE:-/var/run/fxsd.state}
 RJ11_STATE=${APC_RJ11_STATE:-/var/run/aw1000-rj11d.state}
 ORIG=$DATA/original
+OWNER=$ORIG.modem
+LOCK_CONFLICT=0
 STATUS=$RUN/status
 HISTORY=$RUN/history
 G5_AT=/usr/share/5gmodem/atcmd.sh
@@ -33,6 +35,7 @@ LAST_NEIGH=0
 LAST_DATA=0
 CALM_SINCE=0
 DATA_SEEN=0
+DATA_UNMATCHED=0
 STALE_SINCE=
 LAST_REDIAL=-100000
 NEIGH_LIST=
@@ -58,6 +61,7 @@ SIM_ACTIVE=0
 PROBE_NEXT=1
 LAST_LIST_CHECK=0
 S_ST=err
+SIGNAL_TIME=
 OP_KEY=
 OP_NAME=
 OP_NEXT=0
@@ -216,21 +220,26 @@ other_lock_on() {
 	peer_lock_on || [ "$(uci -q get pcilock.cfg.enabled)" = 1 ]
 }
 
-pause_for_peer() {
+clear_radio_status() {
 	local i=1
 
-	# Rediscover the modem and its actual lock after the other app lets go.
-	# Preserve our own original lock so a pending restore can still finish.
-	STATE=peer_lock DETAIL= PORT= STARTED=0 TARGET=0 RECOVERY=1 PENDING=0 ROLLBACK=
-	BAD_SINCE= MISMATCH_SINCE= CALM_SINCE=0 CA_SAMPLE= PROTECT=none
-	DATA_PORT= DATA_STATE= STALE_SINCE= DATA_SEEN=0
 	clear_serving
-	OP_KEY= OP_NAME=
-	NEIGH_LIST= NEIGH_OK=0
+	NEIGH_LIST= NEIGH_OK=0 CA_SAMPLE= DATA_STATE= PROTECT=none
 	while [ "$i" -le "$N" ]; do
 		eval "SEEN_$i=0"
 		i=$((i + 1))
 	done
+}
+
+pause_for_peer() {
+	# Rediscover the modem and its actual lock after the other app lets go.
+	# Preserve our own original lock so a pending restore can still finish.
+	STATE=peer_lock DETAIL= PORT= STARTED=0 TARGET=0 RECOVERY=1 PENDING=0 ROLLBACK=
+	BAD_SINCE= MISMATCH_SINCE= CALM_SINCE=0
+	DATA_PORT= STALE_SINCE= DATA_SEEN=0 DATA_UNMATCHED=0
+	SIGNAL_TIME=
+	clear_radio_status
+	OP_KEY= OP_NAME=
 	phone_state
 }
 
@@ -251,6 +260,7 @@ load_config() {
 	opt_int LOST_SECS lost_secs 10 3 300
 	opt_int VERIFY verify_timeout 20 5 120
 	opt_int PROBE_WAIT probe_timeout 12 5 120
+	opt_int CA_OBSERVE ca_observe "$PROBE_WAIT" 5 120
 	opt_int RETRY retry_delay 60 10 900
 	opt_int NEIGH_EVERY neighbour_interval 30 5 600
 	opt_int PROBE_EVERY probe_interval 300 60 3600
@@ -265,25 +275,29 @@ load_config() {
 }
 
 at() {
-	local esc
+	local esc radio=
 
 	AT_OUT=
 	[ -n "$PORT" ] || return 1
 	peer_lock_on && return 1
+	# sms_tool normally consumes the final OK. Request the raw exchange
+	# for radio observations that can trigger or confirm a lock change.
+	case "$1" in AT+QCAINFO|AT+QENG=*) radio=1 ;; esac
 	if [ "$PORT" = 5gmodem ]; then
-		AT_OUT=$("$G5_AT" "$(g5_port)" "$1" "${2:-5}" 2>/dev/null) || return 1
+		AT_OUT=$(AT_QUERY_RAW="$radio" "$G5_AT" "$(g5_port)" "$1" "${2:-5}" 2>/dev/null) || return 1
 		at_tidy "$1"
 		return
 	fi
 	if [ "$PORT" = qmodem ]; then
-		AT_OUT=$(qm_at "$1" "${2:-5}") || return 1
+		AT_OUT=$(qm_at "$1" "${2:-5}" "$radio") || return 1
 		at_tidy "$1"
 		return
 	fi
 	if [ "$PORT" = mm ]; then
 		AT_OUT=$(mmcli -m any --timeout=$((${2:-5} + 3)) --command="$1" 2>/dev/null) || return 1
 		[ -n "$AT_OUT" ] || return 1
-		# mmcli wraps the reply in single quotes. Keep apostrophes in names.
+		# mmcli consumes the final OK and reports errors via its exit code.
+		# Strip the outer quotes only, keeping apostrophes in names.
 		AT_OUT=${AT_OUT#response: }
 		AT_OUT=${AT_OUT#\'}
 		AT_OUT=${AT_OUT%\'}
@@ -291,7 +305,7 @@ at() {
 		return 0
 	fi
 	if ! ubus list at-daemon >/dev/null 2>&1; then
-		AT_OUT=$(tty_at "$PORT" "$1" "${2:-5}") || return 1
+		AT_OUT=$(tty_at "$PORT" "$1" "${2:-5}" "$radio") || return 1
 		at_tidy "$1"
 		return
 	fi
@@ -314,6 +328,9 @@ at_strip() {
 at_tidy() {
 	AT_OUT=$(printf '%s\n' "$AT_OUT" | grep -v '^AT' | at_strip "$1" | grep .)
 	[ -n "$AT_OUT" ] || return 1
+	# Radio observations can change the lock. Never invent a terminator
+	# for them if a serial reader returned only part of the response.
+	case "$1" in AT+QCAINFO|AT+QENG=*) return 0 ;; esac
 	case "$NL$AT_OUT$NL" in
 	*"${NL}OK$NL"*|*ERROR*) ;;
 	*) AT_OUT=$(printf '%s\nOK\n' "$AT_OUT") ;;
@@ -324,9 +341,9 @@ at_tidy() {
 tty_at() {
 	command -v sms_tool >/dev/null || return 1
 	if command -v timeout >/dev/null; then
-		timeout $(($3 + 3)) sms_tool -d "$1" at "$2" 2>/dev/null
+		timeout $(($3 + 3)) sms_tool ${4:+-D} -d "$1" at "$2" 2>/dev/null
 	else
-		sms_tool -d "$1" at "$2" 2>/dev/null
+		sms_tool ${4:+-D} -d "$1" at "$2" 2>/dev/null
 	fi
 }
 
@@ -373,7 +390,7 @@ qm_at() {
 				timeout "$t" sms_tool_q -d "$p" at "$1"
 				exit $? ;;
 			esac
-			sms_tool_q -d "$p" at "$1"
+			sms_tool_q ${3:+-D} -d "$p" at "$1"
 		else
 			tom_modem -d "$p" -o a -c "$1" -t "$t"
 		fi
@@ -447,11 +464,20 @@ clear_serving() {
 	S_MCC= S_MNC= NR_BAND= NR_RSRP= NR_RSRQ= NR_SINR=
 }
 
+valid_lte_signal() {
+	[ "$S_RSRP" -ge -140 ] 2>/dev/null && [ "$S_RSRP" -le -44 ]
+}
+
 read_serving() {
-	local l sc=
+	local l sc= rat=
 
 	clear_serving
 	at_want 'AT+QENG="servingcell"' '+QENG:servingcell' || return 1
+	case "$NL$AT_OUT$NL" in
+	*ERROR*|*"${NL}BUSY$NL"*|*"${NL}NOCARRIER$NL"*) return 1 ;;
+	*"${NL}OK$NL"*) ;;
+	*) return 1 ;;
+	esac
 	IFS=$NL
 	for l in $AT_OUT; do
 		case "$l" in *+QENG:*) ;; *) continue ;; esac
@@ -461,7 +487,7 @@ read_serving() {
 		IFS=$NL
 		case "$1" in
 		servingcell)
-			sc=$2
+			sc=$2 rat=$3
 			case "$3" in
 			LTE)
 				shift 3
@@ -475,6 +501,7 @@ read_serving() {
 			esac
 			;;
 		LTE)
+			rat=LTE
 			S_MCC=$3 S_MNC=$4
 			S_PCI=$6 S_EAR=$7 S_BAND=$8 S_RSRP=${12} S_RSRQ=${13} S_RSSI=${14} S_SINR=${15}
 			;;
@@ -492,13 +519,23 @@ read_serving() {
 '
 	case "$sc" in
 	NOCONN|CONNECT)
-		if [ -n "$S_PCI" ] && [ -n "$S_EAR" ]; then
-			S_ST=lte
-		elif [ "$S_NR" = 1 ]; then
-			S_ST=other
-		else
-			S_ST=none
-		fi
+		# A split response needs its LTE anchor row. Missing identity
+		# or placeholder RSRP is a failed measurement, not signal loss.
+		case "$rat" in
+		LTE)
+			if [ "$S_PCI" -ge 0 ] 2>/dev/null && [ "$S_PCI" -le 503 ] &&
+			   [ "$S_EAR" -ge 0 ] 2>/dev/null && [ "$S_EAR" -le 262143 ] &&
+			   valid_lte_signal; then
+				S_ST=lte
+			else
+				clear_serving
+				return 1
+			fi
+			;;
+		NR5G-SA) S_ST=other ;;
+		WCDMA|GSM) S_ST=none ;;
+		*) clear_serving; return 1 ;;
+		esac
 		;;
 	SEARCH|LIMSRV) S_ST=none ;;
 	*) return 1 ;;
@@ -507,6 +544,7 @@ read_serving() {
 	[0-9][0-9][0-9]:[0-9][0-9]|[0-9][0-9][0-9]:[0-9][0-9][0-9]) ;;
 	*) S_MCC= S_MNC= ;;
 	esac
+	case "$S_ST" in lte|other) SIGNAL_TIME=$(date +%s) ;; esac
 	return 0
 }
 
@@ -572,6 +610,7 @@ read_ca() {
 		# Unsolicited messages can arrive in the middle of a serial reply.
 		/^\+(CEREG|CGREG|CREG|C5GREG|QIND|QIURC|QNETDEVSTATUS|CMTI|QUSIM):/ { noise = 1; next }
 		{
+			if (ok) { bad = 1; next }
 			role = toupper($1)
 			if (role !~ /^\+QCAINFO:[PS]CC$/) { bad = 1; next }
 			sub(/^\+QCAINFO:/, "", role)
@@ -601,6 +640,13 @@ read_ca() {
 			}
 			bw = mhz[$3]
 			if (state == "active") {
+				# A PCI alone may be only its first digit on a truncated
+				# line. Accept short replies through RSRP and explicit
+				# missing-value markers, but never a chopped active row.
+				if (NF < 7 || ($7 != "-" && $7 != "-32768" &&
+				    ($7 !~ /^-[0-9]+$/ || $7 < -140 || $7 > -44))) {
+					bad = 1; next
+				}
 				count++
 				if (bw == "") unknown = 1
 				total += bw
@@ -677,7 +723,7 @@ sample_ca() {
 }
 
 reset_search() {
-	CA_SEARCH= CA_TRIED=0 CA_VISITED= CA_NEXT= CA_WAIT= CA_SCANS=0
+	CA_SEARCH= CA_TRIED=0 CA_VISITED= CA_ORIGIN= CA_NEXT= CA_WAIT= CA_SCANS=0
 	rm -f "$RUN/restart_search"
 }
 
@@ -686,6 +732,7 @@ reset_search() {
 verify_ca_trial() {
 	local start rc
 
+	check_data map
 	now
 	start=$NOW
 	SWITCH_RESULT=ca_unknown
@@ -710,7 +757,7 @@ verify_ca_trial() {
 			fi
 		fi
 		now
-		[ $((NOW - start)) -lt "$PROBE_WAIT" ] || return 1
+		[ $((NOW - start)) -lt "${CA_OBSERVE:-$PROBE_WAIT}" ] || return 1
 		sleep 2
 	done
 }
@@ -777,29 +824,115 @@ write_lock() {
 }
 
 set_lock() {
-	read_lock && lock_is "$1" && return 0
+	# A delayed CA rollback is conditional on the temporary lock still
+	# belonging to us. Never force-clear a different controller's lock.
+	if [ -n "$2" ]; then
+		read_lock || return 1
+		lock_is "$1" && return 0
+		lock_is "$2" || return 2
+	else
+		read_lock && lock_is "$1" && return 0
+	fi
 	write_lock "$1"
 	read_lock || return 1
 	lock_is "$1" && return 0
+	[ -z "$2" ] || lock_is "$2" || return 2
 	write_lock 0
 	[ "$1" = 0 ] || write_lock "$1"
 	read_lock && lock_is "$1"
 }
 
-take_over() {
+# Auto-selected ports, including qmodem and mm, can point at a different
+# device after a reconnect. Keep only a fingerprint, outside the RPC data.
+modem_key() {
+	local AT_OUT= line id= ok= digest IFS=$NL
+
+	at AT+CGSN 3 || return 1
+	for line in $AT_OUT; do
+		case "$line" in
+		AT+CGSN) continue ;;
+		OK) ok=1; continue ;;
+		esac
+		line=${line#+CGSN:}
+		case "$line" in *[!0-9]*|000000000000000) return 1 ;; esac
+		[ -z "$id" ] && [ "${#line}" = 15 ] || return 1
+		id=$line
+	done
+	[ -n "$id" ] && [ "$ok" = 1 ] || return 1
+	digest=$(printf '%s' "$id" | sha256sum) || return 1
+	digest=${digest%% *}
+	[ "${#digest}" = 64 ] || return 1
+	printf '%s\n' "$digest"
+}
+
+backup_owner() {
+	local key saved
+
+	if [ "$1" != bind ] && [ ! -f "$OWNER" ]; then
+		STATE=backup_unbound
+		return 1
+	fi
+	key=$(modem_key) || { STATE=modem_mismatch; return 1; }
+	if [ "$1" = bind ]; then
+		(umask 077; printf '%s\n' "$key" > "$OWNER.new.$$") &&
+			mv "$OWNER.new.$$" "$OWNER" || { rm -f "$OWNER.new.$$"; return 1; }
+		sync
+		return 0
+	fi
+	if ! read -r saved < "$OWNER" || [ "$saved" != "$key" ]; then
+		STATE=modem_mismatch
+		return 1
+	fi
+}
+
+listed_lock() {
+	local i=1 R
+
+	while [ "$i" -le "$N" ]; do
+		cell_lock "$i"
+		lock_is "$R" && return 0
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# Old packages stored only the original lock. Explicit confirmation is
+# required if ownership cannot be inferred during normal management.
+bind_backup() {
 	local saved
 
+	[ -f "$ORIG" ] && [ ! -e "$OWNER" ] || return 1
+	read -r saved < "$ORIG" && valid_lock "$saved" || return 1
+	load_config
+	other_lock_on && return 1
+	find_port && read_lock && [ ! -e "$OWNER" ] && backup_owner bind
+}
+
+take_over() {
+	local saved prior=$STATE
+
 	# L_VAL is the per-switch snapshot. ORIG survives until management ends.
+	STATE=lock_unknown
 	other_lock_on && return 1
 	read_lock || return 1
 	other_lock_on && return 1
 	if [ -f "$ORIG" ]; then
-		read -r saved < "$ORIG" && valid_lock "$saved"
-		return
+		read -r saved < "$ORIG" && valid_lock "$saved" || return 1
+		if [ ! -e "$OWNER" ] && listed_lock; then
+			backup_owner bind || return 1
+		else
+			backup_owner || return 1
+		fi
+		STATE=$prior
+		return 0
 	fi
 	mkdir -p "$DATA" || return 1
+	# Publish the fingerprint first. An interrupted save must not leave
+	# behind an unbound original that looks like a legacy installation.
+	backup_owner bind || return 1
 	echo "$L_VAL" > "$ORIG.new" && mv "$ORIG.new" "$ORIG" || return 1
 	sync
+	STATE=$prior
 }
 
 cell_lock() {
@@ -831,6 +964,12 @@ mobile() {
 data_up() {
 	local rc=2
 
+	# A single visible interface may belong to a different modem while
+	# ours is attaching. Retry the address match before trusting a probe.
+	if [ "$DATA_UNMATCHED" = 1 ] && [ "$DATA_PORT" = "$PORT" ]; then
+		check_data map
+		[ "$DATA_UNMATCHED" = 0 ] || return 2
+	fi
 	mobile || return 2
 	if command -v curl >/dev/null; then
 		curl --interface "$M_DEV" -o /dev/null -s -m 3 http://1.1.1.1/ 2>/dev/null && return 0
@@ -884,21 +1023,26 @@ check_data() {
 	local ips addresses devices
 
 	if [ "$DATA_PORT" != "$PORT" ]; then
-		DATA_PORT= DATA_SEEN=0
+		DATA_PORT= DATA_SEEN=0 DATA_UNMATCHED=0
 		STALE_SINCE=
 	fi
 	at_want 'AT+CGPADDR' '+CGPADDR:' 1 || { STALE_SINCE=; return 0; }
 	ips=$(printf '%s\n' "$AT_OUT" | awk -F, '
 		/\+CGPADDR:/ && $2 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ && $2 != "0.0.0.0" { printf " %s ", $2 }')
+	# Even an explicit no-address response (0.0.0.0 or an empty context)
+	# rules out using an unrelated interface while ours is attaching.
+	DATA_PORT=$PORT DATA_UNMATCHED=1
+	if [ "$DATA_SEEN" != 1 ]; then
+		DATA_IFC= DATA_DEV=
+	fi
 	[ -n "$ips" ] || { STALE_SINCE=; return 0; }
 	addresses=$(ip -4 -o addr show 2>/dev/null) || { STALE_SINCE=; return 0; }
 	devices=$(printf '%s\n' "$addresses" | awk -v ips="$ips" '
 		{ sub(/\/.*/, "", $4); sub(/@.*/, "", $2) }
 		index(ips, " " $4 " ") { printf "%s ", $2 }')
 	if [ -n "$devices" ]; then
-		DATA_PORT=$PORT
 		if mobile "$devices"; then
-			DATA_IFC=$M_IFC DATA_DEV=$M_DEV DATA_SEEN=1
+			DATA_IFC=$M_IFC DATA_DEV=$M_DEV DATA_SEEN=1 DATA_UNMATCHED=0
 		else
 			# A known IP with no unique logical interface must not fall
 			# back to an unrelated modem while netifd is updating.
@@ -907,6 +1051,9 @@ check_data() {
 		STALE_SINCE=
 		return 0
 	fi
+	# CA trials and post-switch checks must never initiate a stale-IP
+	# reconnect. Only the periodic check can repair the last matched link.
+	[ "$1" != map ] || return 0
 	[ "$DATA_SEEN" = 1 ] || return 0
 	now
 	[ -n "$STALE_SINCE" ] || STALE_SINCE=$NOW
@@ -980,10 +1127,7 @@ held() {
 }
 
 strong() {
-	case "$S_RSRP" in
-	-[0-9]*) [ "$S_RSRP" -ge "$MIN_RSRP" ] ;;
-	*) return 0 ;;
-	esac
+	valid_lte_signal && [ "$S_RSRP" -ge "$MIN_RSRP" ]
 }
 
 wait_on() {
@@ -1015,12 +1159,35 @@ data_result() {
 verify_data() {
 	local rc=0
 
+	check_data map
 	fix_data || rc=$?
 	data_result "$rc"
 }
 
+interrupt_trial() {
+	# Do not allow ordinary lock-loss recovery to undo a manual change
+	# on the very next tick. A service reload resumes normal management.
+	LOCK_CONFLICT=1 STATE=lock_conflict CA_SEARCH=interrupted
+	ROLLBACK= CA_SAMPLE= TARGET=0 PENDING=0 STARTED=0
+	rm -f "$TRIAL"
+}
+
 restore_switch() {
-	if ! set_lock "$ROLLBACK"; then
+	local expected= rc=0
+
+	if [ "$CA_SEARCH" = restoring ] || [ -f "$TRIAL" ]; then
+		recover_trial || return 1
+		[ "$LOCK_CONFLICT" = 0 ] || return 1
+		expected=$TRIAL_LOCK
+	else
+		backup_owner || return 1
+	fi
+	set_lock "$ROLLBACK" "$expected" || rc=$?
+	if [ "$rc" = 2 ]; then
+		interrupt_trial
+		return 1
+	fi
+	if [ "$rc" != 0 ]; then
 		STATE=lock_unknown
 		log "could not restore previous lock, will retry"
 		return 1
@@ -1050,15 +1217,18 @@ restore_switch() {
 recover_trial() {
 	local port temporary previous
 
+	STATE=lock_unknown
 	IFS='|' read -r port temporary previous < "$TRIAL" || return 1
 	valid_lock "$temporary" && valid_lock "$previous" || return 1
+	[ "$port" = "$PORT" ] || { STATE=modem_mismatch; return 1; }
+	backup_owner || return 1
 	read_lock || return 1
-	if [ "$port" = "$PORT" ] && lock_is "$temporary"; then
+	if lock_is "$temporary" || lock_is "$previous"; then
+		TRIAL_LOCK=$temporary
 		ROLLBACK=$previous
 		CA_SEARCH=restoring
 	else
-		rm -f "$TRIAL"
-		CA_SEARCH=interrupted
+		interrupt_trial
 	fi
 }
 
@@ -1073,7 +1243,6 @@ go_cell() {
 	now
 	t0=$NOW
 	if ! take_over; then
-		STATE=lock_unknown
 		log "cannot read or save original lock, leaving modem unchanged"
 		return 2
 	fi
@@ -1143,7 +1312,7 @@ all_lost() {
 	if [ "$RECOVERY" = 0 ] || [ "$LOCK_OPEN" = 0 ]; then
 		label "$TARGET"
 		from=$R
-		take_over || { STATE=lock_unknown; return 1; }
+		take_over || return 1
 		now
 		local t0=$NOW
 		if set_lock 0; then
@@ -1166,11 +1335,19 @@ all_lost() {
 on_loss() {
 	local i IFS=' '
 
+	# A call can continue on a weak LTE connection or move to 3G/2G.
+	# Check before marking the cell failed and between disruptive attempts.
+	is_free || return 1
+	if [ "$1" = mark ] && ! held "$TARGET"; then
+		mark_fail "$TARGET"
+	fi
+	IFS=' '
 	rank_cells
 	for i in $R; do
 		if [ "$i" != "$TARGET" ] && ! held "$i"; then
 			go_cell "$i" cell_lost && return 0
 			[ "$?" = 2 ] && return 1
+			is_free || return 1
 		fi
 	done
 	all_lost
@@ -1326,7 +1503,7 @@ try_up() {
 }
 
 read_neighbours() {
-	local l list= i p e r ca=$1 scanned=0
+	local l list i p e r scanned=0 IFS=' '
 
 	NEIGH_OK=0
 	NEIGH_LIST=
@@ -1336,34 +1513,23 @@ read_neighbours() {
 	else
 		AT_OUT=
 	fi
-	IFS=$NL
-	for l in $AT_OUT $ca; do
-		case "$l" in
-		*+QENG:neighbourcell*)
-			IFS=,
-			set -- ${l#*+QENG:}
-			IFS=$NL
-			if [ "$2" = LTE ]; then
-				list="$list $3:$4:$6"
-				[ "$3:$4" = "$S_EAR:$S_PCI" ] || NEIGH_OK=1
-			fi
-			;;
-		carrier_*=SCC,*,active)
-			# QENG may omit an active secondary. Count it only once per
-			# observation and only when the modem also supplied its RSRP.
-			IFS=,
-			set -- ${l#*=}
-			IFS=$NL
-			[ -n "$6" ] || continue
-			case "$list " in *" $4:$3:"*) continue ;; esac
-			list="$list $4:$3:$6"
-			NEIGH_OK=1
-			;;
-		esac
-	done
-	IFS='
-'
+	# Keep one observation per pair. Prefer a real QENG reading, but let
+	# an active SCC supply RSRP when QENG omits it or returns a sentinel.
+	list=$(printf '%s\n%s\n' "$AT_OUT" "$1" | awk -F, '
+		function add(ear, pci, dbm, key) {
+			if (ear !~ /^[0-9]+$/ || ear > 262143 || pci !~ /^[0-9]+$/ || pci > 503) return
+			key = (ear + 0) ":" (pci + 0)
+			if (!(key in level)) { order[++n] = key; level[key] = "-" }
+			if (level[key] == "-" && dbm ~ /^-[0-9]+$/ && dbm >= -140 && dbm <= -44)
+				level[key] = dbm
+		}
+		/\+QENG:neighbourcell/ && $2 == "LTE" { add($3, $4, $6) }
+		$1 ~ /^carrier_[0-9]+=SCC$/ && $7 == "active" && $6 != "" { add($4, $3, $6) }
+		END { for (i = 1; i <= n; i++) printf " %s:%s", order[i], level[order[i]] }')
 	NEIGH_LIST=${list# }
+	for l in $NEIGH_LIST; do
+		[ "${l%:*}" = "$S_EAR:$S_PCI" ] || { NEIGH_OK=1; break; }
+	done
 	i=1
 	while [ "$i" -le "$N" ]; do
 		eval "p=\$PCI_$i e=\$EAR_$i"
@@ -1417,7 +1583,9 @@ search_ca() {
 	if [ -f "$RUN/restart_search" ]; then
 		reset_search
 	fi
-	if [ "${CA_COUNT:-0}" -ge "$CA_TARGET" ]; then
+	# Loss recovery can change TARGET during the same pass.
+	[ -n "$CA_ORIGIN" ] || CA_ORIGIN=$TARGET
+	if [ "$CA_SEARCH" != interrupted ] && [ "${CA_COUNT:-0}" -ge "$CA_TARGET" ]; then
 		CA_SEARCH=met
 	fi
 	now
@@ -1431,7 +1599,12 @@ search_ca() {
 			CA_SCANS=-1
 		fi
 	fi
-	case "$CA_SEARCH" in met|complete|no_candidates|interrupted) return 0 ;; esac
+	# A later scan may reveal a previously unheard alternative. Keep the
+	# same visited set and reopen only on a fresh scan, never on a timer tick.
+	case "$CA_SEARCH" in
+	met|interrupted) return 0 ;;
+	complete|no_candidates) [ "$fresh" = 1 ] || return 0 ;;
+	esac
 	if [ "$N" -lt 2 ]; then
 		CA_SEARCH=no_candidates
 		return 0
@@ -1442,11 +1615,9 @@ search_ca() {
 	fi
 	CA_SEARCH=observing
 	[ "$CA_SCANS" -ge 2 ] || return 0
-	# read_neighbours changes IFS as it parses the AT response.
-	IFS=' '
 	rank_cells
 	for i in $R; do
-		[ "$i" != "$TARGET" ] || continue
+		[ "$i" != "$TARGET" ] && [ "$i" != "$CA_ORIGIN" ] || continue
 		case " $CA_VISITED " in *" $i "*) continue ;; esac
 		eval "seen=\$SEEN_$i"
 		[ "$seen" -gt 0 ] && ! held "$i" || continue
@@ -1469,9 +1640,9 @@ search_ca() {
 		# A scheduled wait or a call can outlast a neighbour observation.
 		if [ "$fresh" = 0 ]; then
 			LAST_NEIGH=$NOW
-			read_neighbours "$CA_SAMPLE" || { CA_SCANS=-1; CA_SEARCH=unavailable; return 0; }
+			read_neighbours "$CA_SAMPLE" || { CA_NEXT= CA_SCANS=-1 CA_SEARCH=unavailable; return 0; }
 			eval "seen=\$SEEN_$i"
-			[ "$seen" -ge 2 ] || return 0
+			[ "$seen" -ge 2 ] || { CA_NEXT=; return 0; }
 		fi
 		try_up "$i" ca_probe
 		[ "$PENDING" = 0 ] || CA_SEARCH=protected
@@ -1549,7 +1720,7 @@ cell_state() {
 }
 
 write_status() {
-	local i=1 f=$STATUS.new met best result
+	local i=1 f=$STATUS.new met best result checked=0
 
 	# History for the UI is valid only for a continuous stay on this primary.
 	if [ "$S_ST" != lte ] || [ "$STATE" = switching ] || [ "$CA_LAST_KEY" != "$PORT|$S_EAR|$S_PCI" ]; then
@@ -1565,7 +1736,12 @@ write_status() {
 		echo "port=$PORT"
 		echo "port_mode=${PORT_MODE:-auto}"
 		echo "serving=$S_ST"
-		echo "data=$DATA_STATE"
+		echo "signal_time=$SIGNAL_TIME"
+		if [ "$DATA_UNMATCHED" = 1 ] && [ "$DATA_STATE" = up ]; then
+			echo 'data=unknown'
+		else
+			echo "data=$DATA_STATE"
+		fi
 		echo "pci=$S_PCI"
 		echo "earfcn=$S_EAR"
 		echo "band=$S_BAND"
@@ -1615,10 +1791,14 @@ write_status() {
 			case " $CA_VISITED " in
 			*" $i "*) eval "[ \"\$CA_PORT_$i\" != \"\$PORT\" ] || result=\$CA_RESULT_$i" ;;
 			esac
+			if [ "$i" = "$CA_ORIGIN" ] || { [ -n "$result" ] && [ "$result" != testing ]; }; then
+				checked=$((checked + 1))
+			fi
 			cell_state "$i"
 			eval "echo \"cell_$i=\$PCI_$i,\$EAR_$i,$R,$met,$best,$result\""
 			i=$((i + 1))
 		done
+		[ -z "$CA_ORIGIN" ] || echo "ca_checked=$checked"
 	} > "$f" && mv "$f" "$STATUS"
 }
 
@@ -1652,6 +1832,7 @@ turn_off() {
 	local saved
 
 	other_lock_on && return 1
+	backup_owner || return 1
 	case "$OFF_ACTION" in
 	keep) ;;
 	clear)
@@ -1665,7 +1846,7 @@ turn_off() {
 		set_lock "$saved" || return 1
 		;;
 	esac
-	rm -f "$TRIAL" "$ORIG" || return 1
+	rm -f "$TRIAL" "$ORIG" && rm -f "$OWNER" || return 1
 	sync
 	[ "$OFF_ACTION" = keep ] || verify_data
 	log "stopped managing the lock (${OFF_ACTION:-restore})"
@@ -1714,8 +1895,15 @@ tick_on() {
 		phone_state
 		return
 	fi
+	if [ -f "$ORIG" ] && [ ! -e "$OWNER" ]; then
+		take_over || return
+	fi
 	if [ -z "$ROLLBACK" ] && [ -f "$TRIAL" ]; then
-		recover_trial || { STATE=lock_unknown; return; }
+		recover_trial || return
+	fi
+	if [ "$LOCK_CONFLICT" = 1 ]; then
+		STATE=lock_conflict
+		return
 	fi
 	if [ -n "$ROLLBACK" ]; then
 		STATE=lock_unknown
@@ -1780,15 +1968,19 @@ tick_on() {
 		return
 	fi
 
-	case "$S_RSRP" in
-	-[0-9]*) [ "$S_RSRP" -lt "$MIN_RSRP" ] && weak=1 ;;
-	esac
+	if [ "$S_ST" = lte ]; then
+		if ! valid_lte_signal; then
+			STATE=no_answer BAD_SINCE= MISMATCH_SINCE=
+			return
+		fi
+		[ "$S_RSRP" -lt "$MIN_RSRP" ] && weak=1
+	fi
 	if [ "$S_ST" = none ] || [ "$weak" = 1 ]; then
 		[ -n "$BAD_SINCE" ] || BAD_SINCE=$NOW
 		STATE=signal_lost
+		[ "$weak" = 0 ] || STATE=weak_signal
 		if [ $((NOW - BAD_SINCE)) -ge "$LOST_SECS" ]; then
-			held "$TARGET" || mark_fail "$TARGET"
-			on_loss
+			on_loss mark
 		fi
 		return
 	fi
@@ -1865,11 +2057,11 @@ release() {
 		echo "Auto Pci Cell or the firmware PCI lock is active, lock left as it is" >&2
 		return 1
 	fi
-	[ "$OFF_ACTION" != keep ] || { turn_off; return; }
 	find_port || {
 		echo "no working AT port, lock left as it is" >&2
 		return 1
 	}
+	[ "$OFF_ACTION" != keep ] || { turn_off; return; }
 	if ! is_free; then
 		echo "a call or SMS is active, lock left as it is" >&2
 		return 1
@@ -1887,6 +2079,8 @@ main() {
 
 	while :; do
 		if [ "$ENABLED" != 1 ] && [ ! -f "$ORIG" ] && ! watched; then
+			clear_radio_status
+			S_ST=idle
 			STATE=off
 			write_status
 			sleep 10
@@ -1916,9 +2110,12 @@ main() {
 			AT_FAILS=0
 		else
 			AT_FAILS=$((AT_FAILS + 1))
-			STATE=no_answer
+			STATE=no_answer BAD_SINCE= MISMATCH_SINCE=
 			write_status
-			[ "$AT_FAILS" -ge 3 ] && PORT=
+			if [ "$AT_FAILS" -ge 3 ]; then
+				PORT= SIGNAL_TIME= OP_KEY= OP_NAME=
+				DATA_PORT= DATA_STATE= DATA_UNMATCHED=0 DATA_SEEN=0 STALE_SINCE=
+			fi
 			sleep $((INTERVAL * AT_FAILS > 30 ? 30 : INTERVAL * AT_FAILS))
 			continue
 		fi
@@ -1947,5 +2144,13 @@ main() {
 
 case "$1" in
 release) release ;;
+bind-backup)
+	if bind_backup; then
+		echo "Saved lock bound to the selected modem."
+	else
+		echo "Cannot bind backup. Check for an unbound saved lock and a reachable modem." >&2
+		exit 1
+	fi
+	;;
 *) main ;;
 esac

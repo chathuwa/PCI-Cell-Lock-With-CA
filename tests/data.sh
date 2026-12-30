@@ -84,6 +84,26 @@ data_up; expect "$?" 1 'a timed-out curl does not count as success'
 
 has_curl=0 has_ping=1 ping_rc=0 interfaces='first second'
 data_up; expect "$?" 2 'two unmapped mobile interfaces are ambiguous'
+(
+	failures=0
+	# A different modem can be the only one up while ours is attaching.
+	interfaces=first wanted_dev=wwan0 modem_ip=10.0.0.3
+	for modem_ip in 0.0.0.0 '' 10.0.0.3; do
+		check_data map
+		data_up; expect "$?" 2 'a modem still attaching cannot use the sole remaining interface'
+	done
+	check_data
+	data_up; expect "$?" 2 'a known but unmatched address cannot validate another modem'
+	reconnect; expect "$?" 2 'a known but unmatched address cannot reconnect another modem'
+	expect "$calls" '' 'wrong modem remained untouched'
+	modem_ip=10.0.0.1
+	check_data
+	data_up; expect "$?" 0 'data verification resumes once the modem address matches'
+	modem_ip=10.0.0.3
+	check_data
+	data_up; expect "$?" 2 'a stale address is not proof of current connectivity'
+	[ "$failures" = 0 ]
+) || failures=$((failures+1))
 modem_ip=10.0.0.2 wanted_dev=wwan1
 check_data
 data_up; expect "$?" 0 'probe follows the matching modem IP on the second interface'
@@ -114,6 +134,8 @@ reconnect
 expect "$?" 2 'original Auto Pci Cell suppresses reconnect'
 expect "$calls" '' 'original Auto Pci Cell keeps control of the interface'
 peer=0 calls=
+modem_ip=10.0.0.2
+check_data
 fix_data; expect "$?" 1 'failed probes after reconnect must be reported'
 expect "$calls" 'second ' 'repair reconnects the matched interface once'
 ping_rc=0

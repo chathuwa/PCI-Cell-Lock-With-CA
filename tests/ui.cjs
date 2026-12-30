@@ -240,6 +240,28 @@ const network = {
 	rsrp: '-90', rsrq: '-11', sinr: '16', rssi: '-59'
 };
 
+test('an idle monitor shows the last measured signal time without reviving stale readings', async () => {
+	const last = 1700000000;
+	const page = await render({ ...network, serving: 'idle', enabled: '0', state: 'off', signal_time: String(last), updated: String(last + 3600) });
+	assert.ok(page.text.includes('Last signal reading ' + new Date(last * 1000).toLocaleString()));
+	assert.doesNotMatch(page.network, /Example Mobile|4G|B1|-90/);
+	assert.match(page.network, /Waiting for a fresh reading/);
+	assert.doesNotMatch(page.text, /Updated |Invalid Date/);
+});
+
+test('protected and conflicting lock states explain why changes are paused', async () => {
+	for (const [state, expected] of [
+		['lock_conflict', /lock changed.*restart/i],
+		['modem_mismatch', /verify.*modem/i],
+		['backup_unbound', /bind-backup/],
+		['weak_signal', /weak signal/i]
+	]) {
+		const page = await render({ ...network, state, protect: state == 'weak_signal' ? 'phone' : 'none' });
+		assert.match(page.text, expected);
+		assert.match(page.text, /Switching Paused/);
+	}
+});
+
 test('Network displays operator, active bands in primary order and advanced signal readings', async () => {
 	const rows = carriers.map((c, i) => ({ ...c, band: ['1', '40', '7', '3'][i] }));
 	const { network: summary } = await render({ ...network, ca_count: '4', carriers: [rows[1], rows[0], ...rows.slice(2)] });
@@ -489,6 +511,17 @@ test('one-pass progress explains delays, testing and restoring without changing 
 			assert.doesNotMatch(page.text, /37 s/);
 		}
 	}
+});
+
+test('search progress counts checked primary cells and explains late arrivals', async () => {
+	const page = await render({ ...searching, ca_search: 'complete', ca_tried: '3', ca_checked: '4', count: '5' });
+	assert.match(page.text, /4 of 5 cells checked.*watching.*untested/i);
+	assert.doesNotMatch(page.text, /Pass complete|Alternatives tried/);
+	assert.equal(page.options.ca_observe.tab, 'timing');
+	assert.equal(page.options.ca_observe.datatype, 'and(uinteger,range(5,120))');
+	const done = await render({ ...searching, ca_search: 'complete', ca_checked: '5', count: '5' });
+	assert.match(done.text, /Pass complete.*5 of 5 cells checked/i);
+	assert.doesNotMatch(done.text, /watching.*untested/i);
 });
 
 test('a stopped search can be restarted only below target with an active writable lock', async () => {

@@ -7,7 +7,7 @@
 'require uci';
 
 var PKG = 'auto-pci-cell-ca';
-var VERSION = '0.9.0';
+var VERSION = '0.9.1';
 var callStatus = rpc.declare({ object: PKG, method: 'status', expect: {} });
 var callPorts = rpc.declare({ object: PKG, method: 'ports', expect: { ports: [] } });
 var callTest = rpc.declare({ object: PKG, method: 'test_port', params: [ 'port' ], expect: {} });
@@ -147,10 +147,14 @@ var STATES = {
 	peer_lock: [ _('CA locking paused'), 'warn' ],
 	unlisted_lock: [ _('Existing lock is outside the active list'), 'warn' ],
 	lock_unknown: [ _('Cannot verify the 4G lock'), 'warn' ],
+	lock_conflict: [ _('Lock changed during trial'), 'warn' ],
+	modem_mismatch: [ _('Cannot verify the original modem'), 'warn' ],
+	backup_unbound: [ _('Saved lock needs confirmation'), 'warn' ],
+	weak_signal: [ _('Weak signal'), 'warn' ],
 	other_radio: [ _('5G standalone, waiting for 4G'), 'info' ],
 	list_change: [ _('Changing list'), 'warn' ],
 	no_modem: [ _('Modem not found'), 'bad' ],
-	no_answer: [ _('Modem not answering'), 'bad' ],
+	no_answer: [ _('Waiting for a valid modem reading'), 'warn' ],
 	locked: [ _('Locked'), 'ok' ],
 	switching: [ _('Switching'), 'warn' ],
 	signal_lost: [ _('Signal lost'), 'warn' ],
@@ -194,7 +198,7 @@ var CA_SEARCH = {
 	testing: _('Testing primary cell'),
 	complete: _('Pass complete. No reachable cell met the target'),
 	interrupted: _('Stopped because the modem lock changed during a trial'),
-	no_candidates: _('Stopped. No other eligible listed cells are nearby'),
+	no_candidates: _('No other eligible listed cells are nearby'),
 	met: _('Stopped after reaching the target'),
 	disabled: _('Turn on “Try better cells” under Timing to search.'),
 	unavailable: _('Waiting for a valid CA reading or neighbour scan'),
@@ -255,6 +259,9 @@ function renderHead(s) {
 	var st = !s.running ? [ _('Service stopped'), 'bad' ] : (STATES[s.state] || [ s.state || '-', '' ]);
 	var on = s.enabled == '1';
 	var data = s.running && s.state != 'peer_lock' && DATA_CHECKS[s.data];
+	var measured = new Date(+s.signal_time * 1000);
+	var last = +s.signal_time > 0 && isFinite(measured.getTime()) ?
+		_('Last signal reading') + ' ' + measured.toLocaleString() : '';
 
 	return E('div', { 'class': 'apcca-head' }, [
 		E('h2', {}, _('Auto Pci Cell with CA')),
@@ -263,7 +270,7 @@ function renderHead(s) {
 			pill(st[0], st[1]),
 			data ? pill(_('Last check') + ' · ' + data[0], data[1]) : ''
 		]),
-		E('span', { 'class': 'apcca-time' }, s.updated ? _('Updated') + ' ' + new Date(s.updated * 1000).toLocaleTimeString() : '')
+		E('span', { 'class': 'apcca-time' }, last)
 	]);
 }
 
@@ -338,7 +345,7 @@ function renderNetwork(s) {
 	var code = /^\d{3}$/.test(s.mcc) && /^\d{2,3}$/.test(s.mnc) ? s.mcc + '-' + s.mnc : '';
 	var operator = s.operator && !/[<>]/.test(s.operator) ? s.operator : '';
 	var summary = !s.running ? _('Service stopped') : s.state == 'switching' ? _('Switching cells') :
-		s.serving == 'none' ? _('No service') : _('Waiting for modem');
+		s.serving == 'none' ? _('No service') : s.serving == 'idle' ? _('Waiting for a fresh reading') : _('Waiting for modem');
 	var radios = [];
 	if (live) {
 		summary = networkTechnology(s, nr);
@@ -363,7 +370,7 @@ function renderCards(s) {
 	var isLte = s.serving == 'lte';
 	var prio = +s.priority;
 	var cell = isLte ? s.pci + ' / ' + s.earfcn : (s.serving == 'other' ? _('Not on 4G') : (s.serving == 'none' ? _('No service') : '-'));
-	var protect = PROTECT[s.protect];
+	var protect = PROTECT[s.protect] || (['modem_mismatch', 'lock_conflict', 'backup_unbound', 'other_lock'].includes(s.state) ? STATES[s.state][0] : '');
 	var pending = +s.pending;
 	var phone = s.phone == 'none' || !s.phone ? _('Not installed or off') : s.phone;
 
@@ -439,7 +446,15 @@ function renderCASearch(s, map, count) {
 		message = _('Next try in') + ' ' + s.ca_wait + ' s';
 	if (s.ca_next && !stopped && state != 'restoring')
 		message += (state == 'testing' ? ' ' : ' · ' + _('PCI/EARFCN') + ' ') + s.ca_next;
-	if (+s.ca_tried > 0)
+	if (+s.ca_checked > 0 && +s.ca_checked <= +s.count && +s.count <= 5) {
+		var watching = (state == 'complete' || state == 'no_candidates') && +s.ca_checked < +s.count;
+		if (watching && state == 'complete')
+			message = _('No tested cell met the target');
+		message += ' · ' + s.ca_checked + ' ' + _('of') + ' ' + s.count + ' ' + _('cells checked');
+		if (watching)
+			message += ' · ' + _('Watching for untested cells');
+	}
+	else if (+s.ca_tried > 0)
 		message += ' · ' + _('Alternatives tried') + ' ' + s.ca_tried;
 
 	return E('div', { 'class': 'apcca-search' }, [
@@ -666,6 +681,12 @@ function renderAll(s, map) {
 	else {
 		if (s.state == 'other_lock')
 			content.push(E('p', { 'class': 'apcca-warn' }, _('Auto Pci Cell with CA pauses lock changes while the firmware’s PCI lock is on.')));
+		if (s.state == 'lock_conflict')
+			content.push(E('p', { 'class': 'apcca-warn' }, _('The modem lock changed during a trial. The app left the new lock in place. Check it before restarting the service to resume switching.')));
+		if (s.state == 'modem_mismatch')
+			content.push(E('p', { 'class': 'apcca-warn' }, _('The saved lock is protected. Reconnect the original modem and check its AT port.')));
+		if (s.state == 'backup_unbound')
+			content.push(E('p', { 'class': 'apcca-warn' }, _('An older backup has no modem identity. Only after confirming that it belongs to this modem, run /usr/sbin/auto-pci-ca bind-backup on the router.')));
 		content.push(renderNetwork(s), renderCards(s), renderCA(s, map));
 	}
 
@@ -770,10 +791,12 @@ return view.extend({
 		num('timing', 'retry_delay', _('Wait before retrying a failed cell (s)'), _('Doubles after each failure, up to 15 minutes.'), 10, 900, 60);
 		num('timing', 'neighbour_interval', _('Read neighbour list every (s)'), null, 5, 600, 30);
 		o = s.taboption('timing', form.Flag, 'probe', _('Try better cells'),
-			_('Auto tries higher priority cells. For a CA target, the app makes one pass through reachable listed cells using the interval and schedule below. Each try briefly interrupts internet access.'));
+			_('Auto tries higher priority cells. A CA search makes one pass using the interval and schedule below. It can try an untested cell if it becomes reachable later. Each try briefly interrupts internet access.'));
 		o.default = '1';
 		num('timing', 'probe_interval', _('Try a better cell every (s)'), null, 60, 3600, 300).depends('probe', '1');
-		num('timing', 'probe_timeout', _('Time allowed for each try (s)'), null, 5, 120, 12).depends('probe', '1');
+		num('timing', 'probe_timeout', _('Wait for a trial cell to connect (s)'), null, 5, 120, 12).depends('probe', '1');
+		num('timing', 'ca_observe', _('CA observation time (s)'),
+			_('After connecting, wait this long for the CA target and working data. Leave blank to use the trial connection timeout.'), 5, 120, 12).depends('probe', '1');
 		o = s.taboption('timing', form.Flag, 'probe_schedule', _('Only try at set times'),
 			_('Outside these times the app does not try better cells, so the internet is not interrupted. Moving away from a lost cell and moving back through the neighbour list still work at any time.'));
 		o.depends('probe', '1');

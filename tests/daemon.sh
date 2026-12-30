@@ -1,7 +1,7 @@
 #!/bin/sh
 # Run from the project root. Exercise the daemon with a simulated modem and clock.
 dir=$(mktemp -d) || exit 1
-trap 'rm -f "$dir/defs" "$dir/phone" "$dir/status" "$dir/history" "$dir/original" "$dir/peer" "$dir/wanted" "$dir/restart_search" "$dir/ca_trial" "$dir"/peak-*; rmdir "$dir"' EXIT
+trap 'rm -f "$dir/defs" "$dir/phone" "$dir/status" "$dir/history" "$dir/original" "$dir/original.modem" "$dir/peer" "$dir/wanted" "$dir/restart_search" "$dir/ca_trial" "$dir"/peak-*; rmdir "$dir"' EXIT
 sed '/^case "\$1" in$/,$d' files/auto-pci-cell > "$dir/defs" || exit 1
 APC_RUN="$dir" APC_DATA="$dir" APC_FXS_STATE="$dir/phone" APC_RJ11_STATE="$dir/none"
 APC_PEER_ORIG="$dir/peer"
@@ -35,12 +35,18 @@ at() {
 		writes=$((writes + 1))
 		AT_OUT=OK ;;
 	'AT+QENG="servingcell"')
+		if [ -n "$serving_reply" ]; then
+			AT_OUT=$serving_reply
+			at_tidy "$1"; return
+		fi
 		case "$lock" in
 		0) serving=55,525 ;;
 		"$reachable"|"$second"|"$third") serving=${lock##*,},${lock#*,}; serving=${serving%,*} ;;
-		*) AT_OUT='+QENG:servingcell,SEARCH'; return 0 ;;
+		*) AT_OUT='+QENG:servingcell,SEARCH
+OK'; return 0 ;;
 		esac
-		AT_OUT="+QENG:servingcell,NOCONN,LTE,FDD,1,2,A,$serving,1,2,3,4,-80,-9,-60,10" ;;
+		AT_OUT="+QENG:servingcell,NOCONN,LTE,FDD,1,2,A,$serving,1,2,3,4,-80,-9,-60,10
+OK" ;;
 	'AT+QENG="neighbourcell"') AT_OUT=$scan ;;
 	'AT+QCAINFO')
 		case "$lock" in
@@ -48,9 +54,11 @@ at() {
 		"$third") AT_OUT=$third_reply ;;
 		*) AT_OUT=$ca_reply ;;
 		esac
-		at_tidy; return ;;
+		at_tidy "$1"; return ;;
 	'AT+CLCC') AT_OUT=$clcc ;;
 	'AT+CPMS?') AT_OUT='+CPMS:ME,0,20' ;;
+	'AT+CGSN') AT_OUT="${modem_id:-123456789012345}
+OK" ;;
 	*) return 1 ;;
 	esac
 	return 0
@@ -106,6 +114,13 @@ retry_rollback() {
 existing_backup() {
 	echo '2,123,4,456,7' > "$ORIG"
 	lock=1,525,55
+	if take_over || turn_off; then return 1; fi
+	expect "$STATE/$lock/$writes" 'backup_unbound/1,525,55/0'
+	[ ! -f "$OWNER" ] || return 1
+	add_cell 55 525
+	take_over || return 1
+	[ -s "$OWNER" ] || return 1
+	N=1
 	startup_target
 	S_ST=lte S_PCI=55 S_EAR=525
 	try_up 1 probe
@@ -194,6 +209,29 @@ no_backup_release() {
 	release
 }
 
+modem_owner() {
+	# The logical port can still be qmodem after a physical modem change.
+	PORT=qmodem
+	modem_id=ERROR
+	if take_over || [ -f "$ORIG" ]; then return 1; fi
+	modem_id=123456789012345
+	take_over || return 1
+	[ -s "$ORIG.modem" ] || return 1
+	if grep -q "$modem_id" "$ORIG.modem" "$ORIG"; then return 1; fi
+	modem_id=543210987654321 lock=1,900,190
+	for OFF_ACTION in restore clear keep; do
+		if take_over || turn_off; then return 1; fi
+		expect "$lock/$writes" '1,900,190/0'
+		expect "$(cat "$ORIG")" '1,400,175'
+	done
+	modem_id=ERROR
+	if take_over || turn_off; then return 1; fi
+	modem_id=123456789012345 OFF_ACTION=restore
+	turn_off || return 1
+	expect "$lock/$writes" '1,400,175/1'
+	[ ! -f "$ORIG" ] && [ ! -f "$ORIG.modem" ]
+}
+
 invalid_backup() {
 	echo invalid > "$ORIG"
 	if turn_off; then return 1; fi
@@ -235,6 +273,66 @@ switch_history() {
 	all_lost
 	expect "$(tail -n1 "$HISTORY" | cut -d'|' -f6)" data_unknown
 	expect "$lock" 0
+}
+
+weak_call() {
+	# Falling back to a circuit-switched call can also remove the LTE row.
+	(
+		search_setup
+		clcc='+CLCC:1,0,0,0,0'
+		serving_reply="+QENG:servingcell,CONNECT,WCDMA,413,01,FFFF,11${NL}OK"
+		read_serving && tick_on
+		clock=$((clock + 11))
+		read_serving && tick_on
+		expect "$writes/$PROTECT/$lock" '0/call/1,525,252'
+	) || return 1
+	search_setup
+	echo 'state=offhook' > "$FXS_STATE"
+	clcc='+CLCC:1,0,0,0,0'
+	read_serving
+	S_RSRP=-126
+	tick_on; clock=$((clock + 15)); tick_on
+	expect "$writes/$STATE/$PROTECT" 0/weak_signal/phone
+	echo 'state=idle' > "$FXS_STATE"
+	tick_on; clock=$((clock + 6)); tick_on
+	expect "$writes/$PROTECT" 0/call
+	clcc=OK
+	tick_on
+	expect "$writes" 0
+	clock=$((clock + 6)); tick_on
+	expect "$writes/$TARGET" 1/2
+}
+
+idle_snapshot() {
+	load_config() { ENABLED=0; }
+	reachable=$lock ca_reply=OK
+	scan='+QENG:neighbourcellintra,LTE,525,55,-10,-78
+OK'
+	echo "$clock" > "$WANTED"
+	date() { echo "$clock"; }
+	sleep() {
+		if [ "$clock" = 1000 ]; then
+			expect "$(grep '^signal_time=' "$STATUS")" signal_time=1000
+			expect "$(grep '^serving=' "$STATUS")" serving=lte
+			clock=5000
+			return
+		fi
+		expect "$(grep '^signal_time=' "$STATUS")" signal_time=1000
+		expect "$(grep '^serving=' "$STATUS")" serving=idle
+		expect "$(grep -E '^(rsrp|operator|pci|earfcn|nearby|band|data)=.' "$STATUS")" ''
+		exit 0
+	}
+	main
+}
+
+observation_window() {
+	search_setup
+	PROBE_WAIT=30 CA_OBSERVE=6
+	second_reply=OK
+	search_tick 0; search_tick 30
+	expect "$CA_TRIED/$lock" '1/1,525,252'
+	expect "$(cut -d'|' -f5 "$HISTORY")" 6
+	expect "$(grep '^ca_checked=' "$STATUS")" ca_checked=2
 }
 
 disabled() {
@@ -288,6 +386,11 @@ peer_handoff() {
 	if turn_off || write_lock 0; then return 1; fi
 	expect "$writes/$(cat "$ORIG")/$(cat "$APC_PEER_ORIG")" '0/0/1,525,55'
 	rm -f "$APC_PEER_ORIG"
+	find_port() { PORT=fake; }
+	if release 2>/dev/null; then return 1; fi
+	expect "$STATE/$writes" backup_unbound/0
+	bind_backup || return 1
+	if bind_backup; then return 1; fi
 	turn_off || return 1
 	expect "$writes/$lock" 1/0
 	[ ! -f "$ORIG" ]
@@ -370,7 +473,30 @@ network_transports() {
 }
 
 network_radio() {
-	at() { AT_OUT=$reply; at_tidy; }
+	# A partial CONNECT response or bad LTE measurements must not feed
+	# the signal-loss timer, even when they persist beyond LOST_SECS.
+	(
+		startup_target
+		prefix='+QENG:servingcell,CONNECT,LTE,FDD,413,01,ABC1,175,400,1,3,5,DA44'
+		for serving_reply in '+QENG:servingcell,CONNECT' \
+			"+QENG:servingcell,NOCONN${NL}OK" \
+			"+QENG:servingcell,CONNECT${NL}+QENG:LTE,FDD,413,01,ABC1,175,400,1,3${NL}OK" \
+			"$prefix,-32768,-11,-59,16${NL}OK" \
+			"$prefix,-,-11,-59,16${NL}OK" \
+			"$prefix,-90,-11,-59,16" \
+			"$prefix,-90,-11,-59,16${NL}ERROR"; do
+			for delay in 0 15; do
+				clock=$((clock + delay))
+				if read_serving; then tick_on; fi
+			done
+			expect "$S_ST/$S_PCI/$S_RSRP/$writes/$lock" 'err///0/1,400,175'
+		done
+		serving_reply="$prefix,-130,-11,-59,16${NL}OK"
+		read_serving || exit 1
+		tick_on
+		expect "$STATE" weak_signal
+	) || return 1
+	at() { AT_OUT="$reply${NL}OK"; at_tidy "$1"; }
 	reply='+QENG: "servingcell","NOCONN","LTE","FDD",413,01,5F1EA15,252,525,1,5,5,DE10,-90,-11,-59,16'
 	read_serving || return 1
 	expect "$S_ST/$S_MCC/$S_MNC/$S_PCI/$S_EAR/$S_BAND" lte/413/01/252/525/1
@@ -499,6 +625,42 @@ ca_bandwidth=1.4'
 }
 
 ca_errors() {
+	# Raw QModem replies must have a terminator, while mmcli consumes OK.
+	(
+		. "$dir/defs"
+		PEER_INIT="$dir/none" PORT=qmodem S_PCI=175 S_EAR=400
+		qm_at() { [ "$3" = 1 ] && printf '%s\n' "$mock_response"; }
+		mmcli() { printf "response: '%s'\n" "$mock_response"; }
+		mock_response='+QCAINFO:PCC,400,75,LTEBAND1,1,175,-83,-10,-64,12'
+		expect "$(read_ca)" invalid
+		saved=$mock_response
+		mock_response="$saved${NL}OK"
+		expect "$(read_ca | grep '^ca_count=')" ca_count=1
+		mock_response="$saved${NL}+QCAINFO:SCC,1300,100,LTEBAND3,2,5,-8${NL}OK"
+		expect "$(read_ca)" invalid
+		mock_response="$saved${NL}OK${NL}+QCAINFO:SCC,1300,100,LTEBAND3,2,5,-83"
+		expect "$(read_ca)" invalid
+		PORT=/dev/test
+		ubus() { return 1; }
+		timeout() { shift; "$@"; }
+		sms_tool() { [ "$1" = -D ] && printf '%s\r\nOK\r\n' "$saved"; }
+		expect "$(read_ca | grep '^ca_count=')" ca_count=1
+		PORT=mm
+		mock_response=$saved
+		expect "$(read_ca | grep '^ca_count=')" ca_count=1
+		mock_response='+QCAINFO:PCC,400,75,LTEBAND1,1,175'
+		expect "$(read_ca)" invalid
+	) || return 1
+	# The last PCI is chopped. Even with OK, a trial cannot keep that lock.
+	(
+		search_setup
+		second_reply="${second_reply%175,-95*}1${NL}OK"
+		search_tick 0
+		search_tick 30
+		expect "$TARGET/$lock/$writes/$CA_RESULT_2" '1/1,525,252/2/ca_unknown'
+		ca_peak 2
+		expect "$R" 0
+	) || return 1
 	S_ST=lte S_PCI=175 S_EAR=400 STATE=locked
 	echo "$clock" > "$WANTED"
 	ca_reply='+QCAINFO:PCC,400,75,LTEBAND1,1,175,-83
@@ -648,8 +810,12 @@ ca_watched_only() {
 
 ca_settings() {
 	uci() {
-		[ "$3" = auto-pci-cell-ca.main.ca_target ] || return 1
-		echo "$choice"
+		case "$3" in
+		auto-pci-cell-ca.main.ca_target) echo "$choice" ;;
+		auto-pci-cell-ca.main.probe_timeout) echo 17 ;;
+		auto-pci-cell-ca.main.ca_observe) echo "$window" ;;
+		*) return 1 ;;
+		esac
 	}
 	for choice in 0 2 3 4; do
 		load_config
@@ -659,6 +825,13 @@ ca_settings() {
 		load_config
 		expect "$CA_TARGET" 0
 	done
+	for window in '' 4 121 bad; do
+		load_config
+		expect "$CA_OBSERVE" 17
+	done
+	window=23
+	load_config
+	expect "$CA_OBSERVE/$PROBE_WAIT" 23/17
 }
 
 ca_target_preference() {
@@ -830,6 +1003,82 @@ search_once() {
 	[ ! -f "$RUN/restart_search" ]
 }
 
+search_late_cell() {
+	search_setup
+	second_reply=OK third_reply=OK
+	# Three alternatives missed. PCI 41 was absent until after completion.
+	scan='+QENG:neighbourcellinter,LTE,1725,40,-10,-92
+OK'
+	search_tick 0; search_tick 30; search_tick 300; search_tick 300; search_tick 300
+	expect "$CA_SEARCH/$CA_TRIED/$writes" complete/3/6
+	scan='+QENG:neighbourcellinter,LTE,1725,41,-10,-82
+OK'
+	search_tick 30; search_tick 5
+	expect "$SEEN_5/$CA_TRIED/$writes" 1/3/6
+	# A missing observation breaks the streak. Repeated ticks do not
+	# manufacture a second sighting from the last neighbour scan.
+	late=$scan
+	scan='+QENG:neighbourcellinter,LTE,525,46,-10,-81
+OK'
+	search_tick 30
+	scan=$late
+	search_tick 30; search_tick 5
+	expect "$SEEN_5/$CA_TRIED/$writes" 1/3/6
+	search_tick 30; search_tick 300; search_tick 3600
+	expect "$CA_SEARCH/$CA_TRIED/$writes" complete/4/8
+	expect "$(cut -d'|' -f3 "$HISTORY")" '240/1725
+252/400
+40/1725
+41/1725'
+}
+
+search_late_guards() {
+	search_setup
+	ca_reply=OK scan='+QENG:neighbourcellinter,LTE,525,46,-10,-81
+OK'
+	search_tick 0; search_tick 30
+	expect "$CA_SEARCH/$writes" no_candidates/0
+	empty=$scan
+	scan='+QENG:neighbourcellinter,LTE,1725,240,-10,-82
+OK'
+	late=$scan
+	LAST_PROBE=$clock
+	search_tick 30; search_tick 30
+	expect "$CA_SEARCH/$writes" waiting/0
+	PROBE_SCHED=1 PROBE_FROM=00:00 PROBE_TO=00:00
+	search_tick 300
+	expect "$CA_SEARCH/$writes" scheduled/0
+	PROBE_SCHED=0 clcc='+CLCC:1,0,0,0,0'
+	search_tick 30
+	expect "$CA_SEARCH/$PENDING/$writes" protected/2/0
+	# The proposed cell disappeared during the call.
+	clcc=OK GRACE=0 scan=$empty
+	search_tick 5
+	expect "$PENDING/$CA_NEXT/$writes" 0//0
+	scan=$late
+	search_tick 30; search_tick 30
+	expect "$CA_SEARCH/$writes" met/1
+	second_reply=OK scan='+QENG:neighbourcellinter,LTE,400,252,-10,-82
+OK'
+	search_tick 300; search_tick 300
+	expect "$CA_SEARCH/$writes" met/1
+	# A new manual pass starts on the current lock. If loss recovery
+	# moves to a different primary, never auto-probe this starting cell.
+	: > "$RUN/restart_search"
+	scan=$empty
+	search_tick 0; search_tick 30
+	lock=$third
+	startup_target
+	scan=$late
+	search_tick 300; search_tick 300
+	expect "$CA_SEARCH/$writes" no_candidates/1
+	CA_SEARCH=interrupted
+	scan='+QENG:neighbourcellinter,LTE,525,252,-10,-82
+OK'
+	search_tick 300; search_tick 300
+	expect "$CA_SEARCH/$writes" interrupted/1
+}
+
 search_guards() {
 	search_setup
 	PROBE=0
@@ -892,6 +1141,22 @@ OK'
 	expect "$TARGET/$lock/$writes" '2/1,1725,240/1'
 }
 
+search_secondary_fallback() {
+	search_setup
+	# QENG can list the same pair as QCAINFO without a usable RSRP.
+	# Neither duplicate rows nor the SCC count as extra observations.
+	scan='+QENG:neighbourcellinter,LTE,1725,240,-10,-
++QENG:neighbourcellinter,LTE,1725,240,-10,-32768
++QENG:neighbourcellinter,LTE,400,252,-10,-90
++QENG:neighbourcellinter,LTE,400,252,-10,-
+OK'
+	search_tick 0
+	expect "$SEEN_2/$SEEN_3/$writes" 1/1/0
+	expect "$NEIGH_LIST" '1725:240:-83 400:252:-90'
+	search_tick 30
+	expect "$TARGET/$lock/$writes" '2/1,1725,240/1'
+}
+
 search_interrupted() {
 	search_setup
 	search_tick 0
@@ -918,6 +1183,30 @@ search_peer_change() {
 	expect "$lock/$writes" '1,400,252/0'
 	expect "$(grep '^ca_search=' "$STATUS")" ca_search=interrupted
 	[ ! -e "$RUN/ca_trial" ]
+}
+
+trial_ownership() {
+	search_setup
+	second_reply=OK
+	data_up() { clcc='+CLCC:1,0,0,0,0'; return 0; }
+	search_tick 0; search_tick 30
+	expect "$lock/$writes/$ROLLBACK" '1,1725,240/1/1,525,252'
+	clcc=OK GRACE=0
+	PORT=other
+	search_tick 30
+	expect "$lock/$writes/$STATE" '1,1725,240/1/modem_mismatch'
+	PORT=fake
+	# The port now talks to another device with an identical temporary lock.
+	modem_id=543210987654321
+	search_tick 30
+	expect "$lock/$writes" '1,1725,240/1'
+	[ -f "$TRIAL" ] || return 1
+	# While waiting, a user selected a different lock on the original modem.
+	modem_id=123456789012345 lock=$third
+	search_tick 30; search_tick 30; search_tick 600
+	expect "$lock/$writes/$ROLLBACK" '1,400,252/1/'
+	expect "$STATE/$CA_SEARCH" 'lock_conflict/interrupted'
+	[ ! -f "$TRIAL" ]
 }
 
 search_delayed_rollback() {
@@ -968,14 +1257,15 @@ ca_ranking() {
 failed=0
 for test in backup_failure fallback retry_rollback existing_backup empty_list empty_reply delayed_data \
 	pause_during_switch cancel_stale_move \
-	foreign_lock manual_unlock no_backup_release invalid_backup \
+	foreign_lock manual_unlock no_backup_release invalid_backup modem_owner trial_ownership \
+	weak_call idle_snapshot observation_window search_late_cell search_late_guards search_secondary_fallback \
 	call_states phone_grace switch_history disabled firmware_pause peer_pause peer_handoff peer_removed single_failure schedules \
 	neighbour_expiry canonical_cells network_transports network_radio network_operator ca_active ca_idle ca_errors ca_main_loop ca_watched_only \
 	ca_transient ca_noisy ca_last_confirmed ca_no_stale_search \
 	ca_settings ca_target_preference ca_probe_and_loss ca_ranking cell_observations search_from_first search_once \
 	search_guards search_data_failure search_minimum search_skip search_active_secondary \
 	search_interrupted search_peer_change search_delayed_rollback; do
-	rm -f "$ORIG" "$APC_PEER_ORIG" "$FXS_STATE" "$HISTORY" "$STATUS" "$WANTED" "$RUN/restart_search" "$RUN/ca_trial" "$dir"/peak-*
+	rm -f "$ORIG" "$ORIG.modem" "$APC_PEER_ORIG" "$FXS_STATE" "$HISTORY" "$STATUS" "$WANTED" "$RUN/restart_search" "$RUN/ca_trial" "$dir"/peak-*
 	if ( "$test" ); then
 		echo "ok $test"
 	else
