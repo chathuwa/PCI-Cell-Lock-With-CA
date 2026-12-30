@@ -64,7 +64,7 @@ OK" ;;
 }
 
 clock=1000 lock=1,400,175 bad_reads=0 writes=0 reachable= clcc=OK scan=OK data_rc=0 paused=0
-PORT=fake ENABLED=1 GRACE=5 SMS_HOLD=20 LOST_SECS=10 MIN_RSRP=-125 RETRY=60
+PORT=fake ENABLED=1 SWITCH_MODE=auto GRACE=5 SMS_HOLD=20 LOST_SECS=10 MIN_RSRP=-125 RETRY=60
 NEIGH_EVERY=30 PROBE=1 PROBE_EVERY=300 PROBE_WAIT=12 VERIFY=20 INTERVAL=5
 add_cell 175 400
 
@@ -1018,6 +1018,179 @@ search_tick() {
 	write_monitored_status
 }
 
+monitor_settings() {
+	uci() {
+		case "$3" in
+		auto-pci-cell-ca.main.enabled) echo 1 ;;
+		auto-pci-cell-ca.main.ca_target) echo 4 ;;
+		auto-pci-cell-ca.main.probe) echo "$probe" ;;
+		auto-pci-cell-ca.main.switch_mode) echo "$mode" ;;
+		*) return 1 ;;
+		esac
+	}
+	for mode in '' manual invalid; do
+		probe=
+		load_config
+		expect "$SWITCH_MODE/$PROBE/$CA_TARGET" manual/0/4
+		probe=1
+		load_config
+		expect "$SWITCH_MODE/$PROBE" manual/1
+	done
+	mode=auto
+	load_config
+	expect "$SWITCH_MODE/$PROBE" auto/1
+}
+
+monitor_only() {
+	# Reproduce the router's open -> 240/1725 -> trial -> restore sequence.
+	search_setup
+	SWITCH_MODE=manual PROBE=1 lock=0 STARTED=0 TARGET=0
+	serving_reply='+QENG:servingcell,NOCONN,LTE,FDD,413,01,A,240,1725,3,5,5,1,-85,-9,-62,12
+OK'
+	second_reply=OK
+	ca_reply=OK
+	scan='+QENG:neighbourcellintra,LTE,1725,40,-10,-86
+OK'
+	search_tick 0; search_tick 30; search_tick 3600
+	expect "$STATE/$CA_SEARCH/$writes/$lock" monitoring/manual/0/0
+	expect "$(grep '^switch_mode=' "$STATUS")" switch_mode=manual
+	expect "$(grep '^priority=' "$STATUS")" priority=2
+	expect "$(grep '^ca_state=' "$STATUS")" ca_state=inactive
+	expect "$(grep '^cell_4=' "$STATUS")" 'cell_4=40,1725,available,0,0,'
+	test ! -e "$ORIG" || return 1
+	test ! -e "$HISTORY" || return 1
+	# No automatic re-lock, fallback to another cell or unlock on service loss.
+	serving_reply= lock=1,333,88
+	search_tick 0; search_tick 30; search_tick 600
+	expect "$writes/$lock" '0/1,333,88'
+	lock=$second
+	search_tick 60; search_tick 60
+	expect "$STATE/$writes/$lock" 'monitoring/0/1,1725,240'
+	lock=0
+	search_tick 60; search_tick 60
+	expect "$STATE/$writes/$lock" 'monitoring/0/0'
+	CA_TARGET=0
+	search_tick 300; search_tick 300
+	expect "$writes" 0
+}
+
+manual_pass() {
+	search_setup
+	SWITCH_MODE=manual PROBE=0
+	: > "$RUN/pause_search"
+	search_tick 0; search_tick 60
+	expect "$STATE/$CA_SEARCH/$writes" monitoring/manual/0
+	echo "$clock" > "$RUN/restart_search"
+	search_tick 0
+	expect "$CA_SEARCH/$writes" observing/0
+	search_tick 30
+	expect "$STATE/$CA_SEARCH/$writes/$lock" 'monitoring/met/1/1,1725,240'
+	second_reply=OK
+	search_tick 600; search_tick 600
+	expect "$CA_SEARCH/$writes/$lock" 'met/1/1,1725,240'
+	lock=0
+	search_tick 600
+	expect "$writes/$lock" 1/0
+}
+
+manual_open() {
+	# A single listed candidate is eligible if the starting cell is unlisted.
+	search_setup
+	SWITCH_MODE=manual PROBE=0 lock=0 TARGET=0 STARTED=0 N=0
+	add_cell 240 1725
+	ca_reply=OK second_reply=OK
+	search_tick 0
+	echo "$clock" > "$RUN/restart_search"
+	search_tick 0; search_tick 30; search_tick 300
+	expect "$CA_SEARCH/$writes/$lock" complete/2/0
+	expect "$(cut -d'|' -f2,3,4,6 "$HISTORY")" 'open|240/1725|ca_probe|ca_miss'
+	search_tick 600
+	expect "$STATE/$writes" monitoring/2
+}
+
+manual_no_reopen() {
+	search_setup
+	SWITCH_MODE=manual PROBE=1 scan='+QENG:neighbourcellinter,LTE,525,46,-10,-81
+OK'
+	ca_reply=OK
+	search_tick 0
+	echo "$clock" > "$RUN/restart_search"
+	search_tick 0; search_tick 30
+	expect "$CA_SEARCH/$writes" no_candidates/0
+	scan='+QENG:neighbourcellinter,LTE,1725,240,-10,-85
+OK'
+	search_tick 30; search_tick 30; search_tick 600
+	expect "$CA_SEARCH/$writes" no_candidates/0
+	echo "$clock" > "$RUN/restart_search"
+	search_tick 0; search_tick 30
+	expect "$CA_SEARCH/$writes" met/1
+}
+
+manual_guards() {
+	search_setup
+	SWITCH_MODE=manual
+	search_tick 0
+	for t in '' 2 100000 bad; do
+		echo "$t" > "$RUN/restart_search"
+		search_tick 0; search_tick 30
+		test ! -f "$RUN/restart_search" || return 1
+		expect "$writes" 0
+	done
+	echo "$clock" > "$RUN/restart_search"
+	search_tick 0
+	paused=1; search_tick 30
+	paused=0; search_tick 30; search_tick 600
+	expect "$writes" 0
+	echo "$clock" > "$RUN/restart_search"
+	search_tick 0
+	reset_search
+	search_tick 30; search_tick 600
+	expect "$writes" 0
+	echo "$clock" > "$RUN/restart_search"
+	peer=1; search_tick 0
+	peer=0 PORT=fake; search_tick 0; search_tick 30
+	expect "$writes" 0
+}
+
+manual_backup_failure() {
+	search_setup
+	SWITCH_MODE=manual
+	search_tick 0
+	echo "$clock" > "$RUN/restart_search"
+	search_tick 0
+	# If the lock can no longer be verified, a new click is required.
+	bad_reads=3
+	search_tick 30
+	expect "$STATE/$MANUAL_PASS/$writes" lock_unknown/0/0
+	search_tick 30; search_tick 600
+	expect "$CA_SEARCH/$writes" manual/0
+}
+
+manual_interrupted() {
+	search_setup
+	SWITCH_MODE=manual
+	search_tick 0
+	echo "$clock" > "$RUN/restart_search"
+	search_tick 0
+	# An interrupted attempt may roll back only its own temporary lock.
+	( data_up() { exit 0; }; search_tick 30 )
+	test -s "$TRIAL" || return 1
+	lock=$second STARTED=0 TARGET=0
+	reset_search
+	search_tick 0; search_tick 30; search_tick 600
+	expect "$STATE/$CA_SEARCH/$lock/$writes" 'monitoring/manual/1,525,252/1'
+	test ! -e "$TRIAL"
+}
+
+monitor_empty() {
+	search_setup
+	SWITCH_MODE=manual N=0
+	search_tick 0; search_tick 3600
+	expect "$STATE/$CA_COUNT/$writes" no_cells/3/0
+	expect "$(grep '^ca_bandwidth=' "$STATUS")" ca_bandwidth=45
+	expect "$(grep '^priority=' "$STATUS")" priority=0
+}
+
 search_from_first() {
 	search_setup
 	search_tick 0
@@ -1343,6 +1516,7 @@ ca_ranking() {
 failed=0
 for test in backup_failure fallback retry_rollback existing_backup empty_list empty_reply delayed_data \
 	manual_check test_guards upgrade_pause upgrade_priority pause_during_switch cancel_stale_move \
+	monitor_settings monitor_only manual_pass manual_open manual_no_reopen manual_guards manual_interrupted manual_backup_failure monitor_empty \
 	foreign_lock manual_unlock no_backup_release invalid_backup modem_owner trial_ownership \
 	weak_call idle_snapshot observation_window search_late_cell search_late_guards search_secondary_fallback \
 	call_states phone_grace switch_history disabled firmware_pause peer_pause peer_handoff peer_removed single_failure schedules \

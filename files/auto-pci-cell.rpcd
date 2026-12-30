@@ -24,13 +24,36 @@ uptime_seconds() {
 	echo "$seconds"
 }
 
-internet_pending() {
+recent_stamp() {
+	case "$1" in ''|*[!0-9]*) return 1 ;; esac
+	[ -n "$2" ] && [ "$1" -le "$2" ] && [ "$1" -gt $(($2 - 90)) ]
+}
+
+request_pending() {
 	local queued
 
-	[ -n "$1" ] && [ -f "$RUN/test_internet" ] &&
-		read -r queued 2>/dev/null < "$RUN/test_internet" || return 1
-	case "$queued" in ''|*[!0-9]*) return 1 ;; esac
-	[ "$queued" -le "$1" ] && [ "$queued" -gt $(($1 - 90)) ]
+	[ -f "$1" ] && read -r queued 2>/dev/null < "$1" && recent_stamp "$queued" "$2"
+}
+
+publish_request() {
+	local request=$1 now
+
+	now=$(uptime_seconds) || return 1
+	if [ -f "$request" ]; then
+		request_pending "$request" "$now" && return 1
+		rm -f "$request" || return 1
+	fi
+	# Publish the whole timestamp at once. A concurrent click must not
+	# replace a request that the daemon has not processed.
+	if [ "$request" = "$RUN/test_internet" ]; then
+		echo "$now" > "$RUN/wanted" || return 1
+	fi
+	if echo "$now" > "$request.$$" && ln "$request.$$" "$request" 2>/dev/null; then
+		rm -f "$request.$$"
+		return 0
+	fi
+	rm -f "$request.$$"
+	return 1
 }
 
 status_row() {
@@ -61,7 +84,7 @@ status() {
 	json_add_boolean g5 "$([ -x "$G5_AT" ] && echo 1 || echo 0)"
 	json_add_boolean managed "$([ -f "$ORIG" ] && echo 1 || echo 0)"
 	json_add_string original "$(cat "$ORIG" 2>/dev/null)"
-	internet_pending "$now" && json_add_string data_pending 1
+	request_pending "$RUN/test_internet" "$now" && json_add_string data_pending 1
 	json_add_array cells
 	json_close_array
 	json_add_array carriers
@@ -256,7 +279,7 @@ test_port() {
 }
 
 queue_internet() {
-	local k v state= serving= port= search= now request="$RUN/test_internet"
+	local k v state= serving= port= search=
 
 	[ -f "$STATUS" ] && pidof auto-pci-ca >/dev/null || return 1
 	peer_lock_on && return 1
@@ -271,35 +294,68 @@ queue_internet() {
 		esac
 	done < "$STATUS"
 	case "$state" in
-	locked|off|other_radio|no_cells|no_list|recovery|unlisted_lock|list_change|wrong_cell|weak_signal) ;;
+	monitoring|locked|off|other_radio|no_cells|no_list|recovery|unlisted_lock|list_change|wrong_cell|weak_signal) ;;
 	*) return 1 ;;
 	esac
 	case "$search" in testing|restoring) return 1 ;; esac
 	case "$serving" in lte|other) ;; *) return 1 ;; esac
 	[ -n "$port" ] || return 1
-	now=$(uptime_seconds) || return 1
-	if [ -f "$request" ]; then
-		internet_pending "$now" && return 1
-		rm -f "$request" || return 1
+	publish_request "$RUN/test_internet"
+}
+
+queue_search() {
+	local k v enabled= mode= state= port= serving= search= target= ca= carriers=
+	local count= priority= updated= pending=0
+
+	[ -f "$STATUS" ] && ! peer_lock_on || return 1
+	# Read one daemon snapshot. Unlocked and unlisted LTE primaries are
+	# allowed in manual mode, even when no current list row is selected.
+	while IFS='=' read -r k v; do
+		case "$k" in
+		enabled) enabled=$v ;;
+		switch_mode) mode=$v ;;
+		state) state=$v ;;
+		port) port=$v ;;
+		serving) serving=$v ;;
+		ca_search) search=$v ;;
+		ca_target) target=$v ;;
+		ca_state) ca=$v ;;
+		ca_count) carriers=$v ;;
+		count) count=$v ;;
+		priority) priority=$v ;;
+		updated) updated=$v ;;
+		pending) pending=$v ;;
+		esac
+	done < "$STATUS"
+	[ "$enabled" = 1 ] || return 1
+	case "$target" in 2|3|4) ;; *) return 1 ;; esac
+	if [ "$mode" != manual ]; then
+		# Existing automatic installations use a flag, including on upgrade.
+		[ "$state" = locked ] || return 1
+		case "$search" in
+		complete|no_candidates|met|interrupted|paused) touch "$RUN/restart_search" ;;
+		*) return 1 ;;
+		esac
+		return
 	fi
-	# Publish a complete timestamp without replacing a concurrent request.
-	# Only the daemon tests the mobile connection.
-	if echo "$now" > "$RUN/wanted" && echo "$now" > "$request.$$" &&
-	   ln "$request.$$" "$request" 2>/dev/null; then
-		rm -f "$request.$$"
-		return 0
-	fi
-	rm -f "$request.$$"
-	return 1
+	[ "$state" = monitoring ] && [ "$serving" = lte ] && [ -n "$port" ] &&
+		[ "$pending" = 0 ] && [ ! -f "$RUN/ca_trial" ] || return 1
+	case "$search" in manual|met|complete|no_candidates|interrupted) ;; *) return 1 ;; esac
+	case "$count:$priority" in 1:0|[2-5]:[0-5]) ;; *) return 1 ;; esac
+	[ "$priority" -le "$count" ] || return 1
+	case "$ca:$carriers" in
+	active:2|active:3) [ "$carriers" -lt "$target" ] || return 1 ;;
+	inactive:|inactive:1) ;;
+	*) return 1 ;;
+	esac
+	recent_stamp "$updated" "$(date +%s)" && pidof auto-pci-ca >/dev/null &&
+		[ "$(uci -q get pcilock.cfg.enabled)" != 1 ] || return 1
+	publish_request "$RUN/restart_search"
 }
 
 restart_search() {
 	# Only the daemon changes locks. A new pass uses all normal probe guards.
-	if [ -f "$STATUS" ] && ! peer_lock_on &&
-	   grep -qx 'enabled=1' "$STATUS" && grep -qx 'state=locked' "$STATUS" &&
-	   grep -qx 'ca_target=[234]' "$STATUS" &&
-	   grep -Eq '^ca_search=(complete|no_candidates|met|interrupted|paused)$' "$STATUS" &&
-	   touch "$RUN/restart_search"; then
+	if queue_search; then
 		echo '{ "result": "ok" }'
 	else
 		echo '{ "result": "unavailable" }'

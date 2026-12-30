@@ -7,7 +7,7 @@
 'require uci';
 
 var PKG = 'auto-pci-cell-ca';
-var VERSION = '0.9.2';
+var VERSION = '0.9.3';
 var callStatus = rpc.declare({ object: PKG, method: 'status', expect: {} });
 var callPorts = rpc.declare({ object: PKG, method: 'ports', expect: { ports: [] } });
 var callTest = rpc.declare({ object: PKG, method: 'test_port', params: [ 'port' ], expect: {} });
@@ -162,6 +162,7 @@ var STATES = {
 	no_modem: [ _('Modem not found'), 'bad' ],
 	no_answer: [ _('Waiting for a valid modem reading'), 'warn' ],
 	locked: [ _('Locked'), 'ok' ],
+	monitoring: [ _('Monitoring'), 'info' ],
 	switching: [ _('Switching'), 'warn' ],
 	signal_lost: [ _('Signal lost'), 'warn' ],
 	wrong_cell: [ _('On another cell'), 'warn' ],
@@ -206,6 +207,7 @@ var CA_ERRORS = {
 };
 
 var CA_SEARCH = {
+	manual: _('Monitoring the current cell. No search is running.'),
 	observing: _('Checking which listed neighbours are reachable'),
 	scheduled: _('Waiting for the scheduled search window'),
 	waiting: _('Waiting for the next try'),
@@ -388,7 +390,7 @@ function renderInternet(s, map) {
 	if (!s.running)
 		return '';
 	var canTest = !map.readonly && s.port && (s.serving == 'lte' || s.serving == 'other') &&
-		['locked', 'off', 'other_radio', 'no_cells', 'no_list', 'recovery', 'unlisted_lock', 'list_change', 'wrong_cell', 'weak_signal'].includes(s.state) &&
+		['locked', 'monitoring', 'off', 'other_radio', 'no_cells', 'no_list', 'recovery', 'unlisted_lock', 'list_change', 'wrong_cell', 'weak_signal'].includes(s.state) &&
 		s.ca_search != 'testing' && s.ca_search != 'restoring';
 	var success = dataTime(s.data_success_time), attempt = dataTime(s.data_test_time);
 	var request = map._apccaTest, pending = s.data_pending == '1';
@@ -462,6 +464,7 @@ function renderCards(s) {
 	var prio = +s.priority;
 	var cell = isLte ? s.pci + ' / ' + s.earfcn : (s.serving == 'other' ? _('Not on 4G') : (s.serving == 'none' ? _('No service') : '-'));
 	var protect = PROTECT[s.protect] || (['modem_mismatch', 'lock_conflict', 'backup_unbound', 'other_lock'].includes(s.state) ? STATES[s.state][0] : '');
+	var manual = s.switch_mode == 'manual' || s.state == 'monitoring';
 	var pending = +s.pending;
 	var phone = s.phone == 'none' || !s.phone ? _('Not installed or off') : s.phone;
 
@@ -470,7 +473,7 @@ function renderCards(s) {
 		E('div', { 'class': 'apcca-card apcca-card-phone' }, [
 			E('div', {}, [
 				E('h4', {}, _('Switching')),
-				E('div', { 'class': 'apcca-big' }, protect ? _('Paused') : _('Allowed')),
+				E('div', { 'class': 'apcca-big' }, protect ? _('Paused') : (manual ? _('Manual only') : _('Allowed'))),
 				E('div', { 'class': 'apcca-sub' }, protect ? protect : (pending > 0 ? _('Waiting to go to priority') + ' ' + pending : _('Phone') + ': ' + phone))
 			]),
 			phoneBadge(s.phone)
@@ -509,30 +512,51 @@ function renderCAError(s, reason) {
 	]);
 }
 
-function restartSearch(ev) {
+function restartSearch(ev, map, manual, state) {
 	var button = ev.currentTarget;
+	if (button.disabled || map._apccaSearch)
+		return;
+	if (manual && !window.confirm(_('Start one search through the listed cells? Each trial can briefly interrupt your WAN connection and PassWall. This can happen several times.')))
+		return;
+	if (manual)
+		map._apccaSearch = { state: state, expires: Date.now() + 90000 };
 	button.disabled = true;
 	return callRestartSearch().then(function(reply) {
 		if (reply.result != 'ok')
 			throw new Error(reply.error || _('The service did not accept the request.'));
 		button.textContent = _('Search requested');
 	}).catch(function(e) {
+		map._apccaSearch = null;
 		button.disabled = false;
-		ui.addNotification(null, E('p', {}, _('Could not restart the CA search.') + ' ' + e.message), 'warning');
+		ui.addNotification(null, E('p', {}, _('Could not start the CA search.') + ' ' + e.message), 'warning');
 	});
 }
 
 function renderCASearch(s, map, count) {
 	var target = caTarget(s), state = s.ca_search, message = CA_SEARCH[state];
+	var manual = s.state == 'monitoring' && s.switch_mode != 'auto';
+	var automatic = s.state == 'locked' && s.switch_mode != 'manual';
 	if (!target || !s.running || s.enabled != '1' || !message || (count == null && state == 'unavailable') ||
-	    (s.state != 'locked' && state != 'testing' && state != 'restoring'))
+	    (!manual && !automatic && state != 'testing' && state != 'restoring'))
 		return '';
 
-	var stopped = state == 'complete' || state == 'no_candidates' || state == 'met' || state == 'interrupted' || state == 'paused';
+	var stopped = state == 'complete' || state == 'no_candidates' || state == 'met' || state == 'interrupted' ||
+		(manual ? state == 'manual' : state == 'paused');
 	var below = count != null && count < target;
-	var canRestart = stopped && below && s.state == 'locked' && !map.readonly;
+	var alternative = /^[1-5]$/.test(s.count) && /^[0-5]$/.test(s.priority) &&
+		+s.priority <= +s.count && (+s.count > 1 || +s.priority == 0);
+	var validReading = s.ca_state == 'active' ? /^[23]$/.test(s.ca_count) :
+		s.ca_state == 'inactive' && (!s.ca_count || s.ca_count == '1');
+	var canRestart = stopped && below && !map.readonly &&
+		(automatic || (manual && s.serving == 'lte' && s.port && !+s.pending && alternative && validReading));
+	// A pass may already have finished by the first poll after the request.
+	var request = map._apccaSearch;
+	if (request && (!manual || state != request.state || Date.now() >= request.expires))
+		map._apccaSearch = null;
 	if (state == 'met' && below)
 		message = _('Stopped when the target was reached earlier');
+	if (manual && stopped && below && !alternative)
+		message = _('Add another cell to the active list before starting a search.');
 	if (state == 'paused' && canRestart)
 		message = _('Search paused after upgrade. Choose Search again to try other cells.');
 	if (state == 'waiting' && +s.ca_wait > 0)
@@ -540,7 +564,7 @@ function renderCASearch(s, map, count) {
 	if (s.ca_next && !stopped && state != 'restoring')
 		message += (state == 'testing' ? ' ' : ' · ' + _('PCI/EARFCN') + ' ') + s.ca_next;
 	if (+s.ca_checked > 0 && +s.ca_checked <= +s.count && +s.count <= 5) {
-		var watching = (state == 'complete' || state == 'no_candidates') && +s.ca_checked < +s.count;
+		var watching = automatic && (state == 'complete' || state == 'no_candidates') && +s.ca_checked < +s.count;
 		if (watching && state == 'complete')
 			message = _('No tested cell met the target');
 		message += ' · ' + s.ca_checked + ' ' + _('of') + ' ' + s.count + ' ' + _('cells checked');
@@ -550,12 +574,19 @@ function renderCASearch(s, map, count) {
 	else if (+s.ca_tried > 0)
 		message += ' · ' + _('Alternatives tried') + ' ' + s.ca_tried;
 
+	if (map._apccaSearch)
+		message = _('Search requested');
+	var warning = manual ? _('A search can briefly interrupt internet access over WAN and PassWall several times.') :
+		_('Each try briefly interrupts internet access.');
 	return E('div', { 'class': 'apcca-search' }, [
 		E('div', {}, [
 			E('strong', {}, _('CA search') + ' · '), message,
-			canRestart ? E('small', {}, _('Each try briefly interrupts internet access.')) : ''
+			canRestart ? E('small', {}, warning) : ''
 		]),
-		canRestart ? E('button', { 'class': 'btn cbi-button', 'type': 'button', 'click': restartSearch }, _('Search again')) : ''
+		canRestart && !map._apccaSearch ? E('button', {
+			'class': 'btn cbi-button', 'type': 'button',
+			'click': function(ev) { return restartSearch(ev, map, manual, state); }
+		}, manual ? _('Start search') : _('Search again')) : ''
 	]);
 }
 
@@ -816,28 +847,37 @@ return view.extend({
 		var m, s, o;
 
 		m = new form.Map(PKG, null,
-			_('Keeps the modem on your best 4G cell. Only 4G locks are changed, never 5G locks, bands or network mode. Every switch drops the internet for a short time.'));
+			_('Monitor your current cell and LTE carrier aggregation. Switching changes only the 4G lock and can briefly interrupt WAN and PassWall.'));
 
 		s = m.section(form.NamedSection, 'main', 'settings', _('Settings'));
 		s.tab('general', _('General'));
 		s.tab('timing', _('Timing'));
 
 		o = s.taboption('general', form.Flag, 'enabled', _('Turn on'),
-			_('When off, the app changes nothing and only shows status.'));
+			_('Keep monitoring the current cell and carrier count even when this page is closed.'));
+		o.default = '0';
 		o.rmempty = false;
 
-		o = s.taboption('general', form.ListValue, 'off_action', _('When turned off'));
+		o = s.taboption('general', form.ListValue, 'switch_mode', _('Switching mode'),
+			_('Manual mode monitors the current cell and changes cells only when you choose Start search. Automatic mode manages locks and can switch cells on signal loss.'));
+		o.value('manual', _('Manual search only'));
+		o.value('auto', _('Automatic cell management'));
+		o.default = 'manual';
+		o.rmempty = false;
+
+		o = s.taboption('general', form.ListValue, 'off_action', _('When turned off'),
+			_('If the app saved a lock, restoring or clearing it may briefly interrupt WAN and PassWall. Choose Keep the current lock to avoid a change.'));
 		o.value('restore', _('Put back the lock from before the app started'));
 		o.value('keep', _('Keep the current lock'));
 		o.value('clear', _('Remove the 4G lock'));
 
 		o = s.taboption('general', form.ListValue, 'ca_target', _('LTE carrier aggregation target'),
-			_('Auto follows list order. With locking on, the app prefers listed primary cells that reached the minimum since router boot on the same AT port, PCI and EARFCN. List order breaks ties. Enable “Try better cells” under Timing to search. The network controls carrier count and duration. The app cannot force permanent CA.'));
+			_('Auto sets no minimum. Select 2CA, 3CA or 4CA and apply settings to use Start search in manual mode when below target. The network controls carrier activation. The app cannot force permanent CA.'));
 		o.value('0', _('Auto'));
 		o.value('2', '2CA');
 		o.value('3', '3CA');
 		o.value('4', '4CA');
-		o.default = '0';
+		o.default = '4';
 		o.rmempty = false;
 
 		o = s.taboption('general', form.ListValue, 'at_port_mode', _('AT port'));
@@ -876,7 +916,9 @@ return view.extend({
 		}
 
 		num('timing', 'interval', _('Check every (s)'), null, 1, 60, 5);
-		num('timing', 'lost_secs', _('Signal gone for (s) before moving'), null, 3, 300, 10);
+		o = num('timing', 'lost_secs', _('Signal gone for (s) before moving'), null, 3, 300, 10);
+		o.retain = true;
+		o.depends('switch_mode', 'auto');
 		o = s.taboption('timing', form.Value, 'min_rsrp', _('Treat as lost below RSRP (dBm)'));
 		o.datatype = 'and(integer,range(-140,-44))';
 		o.placeholder = '-125';
@@ -884,22 +926,34 @@ return view.extend({
 		num('timing', 'retry_delay', _('Wait before retrying a failed cell (s)'), _('Doubles after each failure, up to 15 minutes.'), 10, 900, 60);
 		num('timing', 'neighbour_interval', _('Read neighbour list every (s)'), null, 5, 600, 30);
 		o = s.taboption('timing', form.Flag, 'probe', _('Try better cells'),
-			_('Auto tries higher priority cells. A CA search makes one pass using the interval and schedule below. It can try an untested cell if it becomes reachable later. Each try briefly interrupts internet access.'));
-		o.default = '1';
-		num('timing', 'probe_interval', _('Try a better cell every (s)'), null, 60, 3600, 300).depends('probe', '1');
-		num('timing', 'probe_timeout', _('Wait for a trial cell to connect (s)'), null, 5, 120, 12).depends('probe', '1');
-		num('timing', 'ca_observe', _('CA observation time (s)'),
-			_('After connecting, wait this long for the CA target and working data. Leave blank to use the trial connection timeout.'), 5, 120, 12).depends('probe', '1');
+			_('Automatic mode can try higher priority cells. With a CA target it makes one pass using the interval and schedule below, including untested cells that become reachable later. Each try briefly interrupts internet access and can disrupt PassWall.'));
+		o.default = '0';
+		o.rmempty = false;
+		o.depends('switch_mode', 'auto');
+
+		function trialTiming(option) {
+			// A manual pass uses these options even when automatic probing is off.
+			option.depends('switch_mode', 'manual');
+			option.depends({ switch_mode: 'auto', probe: '1' });
+			option.retain = true;
+		}
+
+		trialTiming(num('timing', 'probe_interval', _('Time between cell trials (s)'), null, 60, 3600, 300));
+		trialTiming(num('timing', 'probe_timeout', _('Wait for a trial cell to connect (s)'), null, 5, 120, 12));
+		trialTiming(num('timing', 'ca_observe', _('CA observation time (s)'),
+			_('After connecting, wait this long for the CA target and working data. Leave blank to use the trial connection timeout.'), 5, 120, 12));
 		o = s.taboption('timing', form.Flag, 'probe_schedule', _('Only try at set times'),
-			_('Outside these times the app does not try better cells, so the internet is not interrupted. Moving away from a lost cell and moving back through the neighbour list still work at any time.'));
-		o.depends('probe', '1');
+			_('A requested search waits for the scheduled hours. In automatic mode, signal-loss recovery can still switch cells outside these hours.'));
+		trialTiming(o);
 		o = s.taboption('timing', form.Value, 'probe_from', _('Start trying at'));
 		o.placeholder = '01:00';
+		o.retain = true;
 		o.rmempty = false;
 		o.depends('probe_schedule', '1');
 		o.validate = hhmm;
 		o = s.taboption('timing', form.Value, 'probe_to', _('Stop trying at'));
 		o.placeholder = '06:00';
+		o.retain = true;
 		o.rmempty = false;
 		o.depends('probe_schedule', '1');
 		o.validate = hhmm;
@@ -913,7 +967,7 @@ return view.extend({
 		o.rmempty = false;
 
 		s = m.section(form.GridSection, 'cell', _('Main priority list'),
-			_('Auto prefers cells from top to bottom. With a CA target, this order breaks ties. Use the arrows or drag rows to change the order. Up to 5 cells. The lock is removed only when every cell on the list has failed.'));
+			_('Add up to 5 cells. A search prefers primary cells that met the minimum since boot on the same AT port, PCI and EARFCN. List order breaks ties. Use the arrows or drag rows to change the order.'));
 		s.anonymous = true;
 		s.addremove = true;
 		s.sortable = true;

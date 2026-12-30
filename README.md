@@ -1,24 +1,32 @@
 # Auto Pci Cell with CA
 
-Keeps a Quectel modem on your best 4G cell. You make a list of cells in the order you want them, and it moves down the list when a cell loses signal and back up when a better one returns. Made for the Arcadyan AW1000 with an RG500Q EA modem. It works on NoobWRT and MyWRT through ubus at daemon, on OpenWrt with ModemManager through mmcli, with the 5G Modem app through its own AT helper, with QModem through its own AT tool, and straight on the serial port with sms_tool when none of those are there.
+Monitor the current LTE cell, signal and carrier aggregation on a Quectel modem. **Manual switching is the default in v0.9.3.** You can watch for 4CA without changing the current PCI lock, then choose **Start search** when you are ready to try other primary cells.
 
-## What it does
+Designed for the Arcadyan AW1000 with a Quectel RG500Q-EA. The app supports the ubus AT daemon on NoobWRT and MyWRT, ModemManager through `mmcli`, the 5G Modem and QModem AT helpers, and direct serial access through `sms_tool`.
 
-Each list holds up to five PCI and EARFCN pairs. On the status page, **Add to main list** saves the form and stages the new cell. Choose **Save & Apply** to activate the changes. Disabled rows still count toward the five main list entries, even while a timed list is active.
+## Monitor the current cell and 4CA
 
-The selected cell stays the primary carrier. The network can still add other carriers for aggregation. After a switch the app checks the mobile connection. **Recent switches** distinguishes a failed lock from a successful lock where the app could not verify data. The app never reconnects the modem or cycles the network interface. Changing the primary cell can still briefly interrupt internet access.
+1. [Install the package](#install) and open **Services → Auto Pci Cell with CA**.
+2. Under **Settings → General**, select **Turn on**, set **Switching mode** to **Manual search only** and set **LTE carrier aggregation target** to **4CA**. Choose **Save & Apply**.
+3. Check **Network** and **Carrier aggregation (LTE)**. You can close LuCI and leave monitoring running.
 
-While off, the app skips modem discovery and polling unless a lock still needs to be restored or the status page was viewed in the last minute. With the default settings, a settled lock is checked for signal every 15 seconds. The app verifies the actual 4G lock about every 30 seconds, including when a manual unlock leaves the serving cell unchanged. When polling pauses, the page clears old radio details. **Last signal reading** shows when the modem last returned a valid measurement.
+No cell list or existing lock is required for monitoring. In manual mode (`switch_mode=manual`), the app follows the serving cell even if the modem is unlocked or the cell is outside your list. A low carrier count, weak signal, loss of service or a network handover will not make the app set, repair or clear a PCI lock. A previously requested trial can still finish restoring the lock it replaced.
 
-Before changing a lock, the app saves the original for restoration when turned off. Each optional attempt also remembers the lock in effect immediately before that attempt. A failed attempt restores that lock, including an open lock used for fallback service. If the app cannot read or save the original, it leaves the modem unchanged.
+**Changing the primary cell can interrupt WAN access and PassWall connections several times during a search.** Only [start a search](#start-a-search) when a brief outage is acceptable. The app leaves network interface settings, PassWall settings, 5G locks, band preferences and network mode unchanged.
+
+**Turning the app off or removing it can change the lock.** If the app has a saved original lock, it follows the configured action to restore, keep or clear the lock. To keep monitoring without automatic changes, leave the app on in manual mode.
+
+## Cells and saved locks
+
+Each list holds up to five PCI and EARFCN pairs. **Add to main list** saves the form and stages the new cell. Choose **Save & Apply** to activate changes. Disabled rows still count toward the limit, even while a timed list is active.
+
+Before changing a lock, the app saves the original for the configured off action. Each trial also records the lock in effect immediately before that attempt. If it cannot read or save the original, it leaves the modem unchanged.
 
 New lock backups include a local modem fingerprint in `/etc/auto-pci-cell-ca/original.modem`. The app hashes the identifier returned by `AT+CGSN` and stores only the hash in a root-only file. If it cannot verify the modem, it leaves the backup and lock in place. When a call delays a CA rollback, the app checks modem identity, port and the current lock again. If the lock changed to a different cell, it pauses. Verify the lock before restarting the service.
 
 Each timed list has its own switch. Times use the router clock and can cross midnight. Start and end must differ. The start is included and the end is excluded. If several lists overlap, the first one wins.
 
-Calls, SMS activity, the configured grace period and an unreadable call state delay switching, including recovery from a weak LTE signal or loss of LTE during a voice call. Signal loss must persist for the configured delay. Only valid measurements count. Once free to switch, the app tries the remaining eligible cells even if probing is off, then opens the lock if all cells fail.
-
-It starts at boot and runs without the LuCI page open. It only sends 4G lock commands and never changes 5G locks, bands or network mode.
+While **Turn on** is unchecked, the app skips modem polling unless a lock action is pending or the status page was viewed in the last minute. When polling pauses, the page clears old radio details. **Last signal reading** shows when the modem last returned a valid measurement.
 
 ## Network
 
@@ -32,7 +40,7 @@ While the status page is being monitored, the app reads the registered operator 
 
 ### Check the mobile connection
 
-Choose **Test internet** in the Network panel to queue a check on the mobile interface. The button appears with write access and an active mobile connection, including when automatic locking is off. It is hidden during switching and lock conflicts. The test leaves the cell lock, network interfaces and PassWall settings unchanged.
+Choose **Test internet** in the Network panel to queue a check on the mobile interface. The button appears with write access and an active mobile connection, including while **Turn on** is unchecked. It is hidden during switching and lock conflicts. This test never starts a cell search or changes the lock, network interfaces or PassWall settings.
 
 | Last check | Meaning |
 |---|---|
@@ -61,35 +69,32 @@ Open **Services → Auto Pci Cell with CA** and look under **Carrier aggregation
 
 Only the registered LTE primary and active LTE secondary carriers count toward the total. Inactive and deconfigured carriers stay visible when reported. A dash marks a missing value, including the total if any active bandwidth is unknown. **No active CA** means the modem reported no active LTE secondary carriers.
 
-**Retrying** means the app could not verify the current reading. Regular checks allow a three-second AT timeout and retry once after a second. Cell trials already repeat checks within their observation window. If the modem is busy, the reply is incomplete or the primary changes, the page explains what happened. A **Last confirmed** count shows when a recent reading was verified on the same primary. The app keeps this summary in memory for up to 45 seconds. Only fresh readings can confirm a target or trigger a new trial.
+**Retrying** means the app could not verify the current reading. Regular checks allow a three-second AT timeout and retry once after a second. Cell trials repeat checks within their observation window. If the modem is busy, the reply is incomplete or the primary changes, the page explains what happened. A **Last confirmed** count shows when a recent reading was verified on the same primary. The app keeps this summary in memory for up to 45 seconds. Only fresh readings can confirm a target or qualify a cell for a trial.
 
 Incomplete serving-cell reports and invalid LTE signal values such as `-32768` do not count as loss of service. Serial helpers need to return complete radio replies, including the final `OK`. Older helpers that suppress this marker in raw mode can leave the app waiting for a valid reading.
 
 If **Retrying** persists, use **Test the port** and check the modem's `AT+QCAINFO` response. When [QModem uses its shared AT daemon](https://github.com/FUjr/QModem/blob/main/docs/rpcd-at-daemon-userguide.md) for the selected port, the app uses that queue too. The app leaves QModem settings unchanged.
 
-### Choose a CA target
+### Start a search
 
-1. In **Services → Auto Pci Cell with CA**, add the PCI and EARFCN pairs you want to allow and enable automatic locking.
-2. Under **Settings → General → LTE carrier aggregation target**, choose **2CA**, **3CA** or **4CA**. This is a minimum. For example, a 4CA connection meets a 3CA target. Select **Auto** for ordinary priority-based locking.
-3. Under **Timing**, enable **Try better cells**, set the interval and any permitted hours, then select **Save & Apply**. **Each trial briefly interrupts internet access.** With this option off, the app still monitors CA and can prefer previously successful cells during normal switching.
+1. Keep **Manual search only** selected. Add at least one alternative PCI and EARFCN pair to the active list and put the entries in order of preference.
+2. Choose a minimum of **2CA**, **3CA** or **4CA**. A 4CA connection meets a 3CA target. **Auto** has no minimum. The target and the switching mode are separate settings.
+3. Under **Timing**, set the interval and any permitted hours. Choose **Save & Apply**. Manual searches do not require **Try better cells**.
+4. When a live LTE reading is below the selected minimum, choose **Start search** under **Carrier aggregation (LTE)** and confirm one pass. For example, you can start a search at **3CA active** with a **4CA** target. If the reading is missing, wait for a fresh one.
 
-### How the search works
+The app skips the starting primary and tries each eligible listed alternative at most once. It prefers entries that previously reached the target, then follows the list order. A candidate needs two qualifying observations with sufficient signal. An active secondary can supply missing neighbour signal data for the same PCI and EARFCN. The same cell counts only once per scan. By default the scans are 30 seconds apart and successive trials start at least five minutes apart. Scheduled hours, calls, SMS activity, the grace period and an unreadable call state can delay a trial.
 
-If your first-choice cell shows **3CA active** and you choose **4CA**, the app can now test lower-priority entries even when no cell has reached 4CA before. It checks the active list against two observations of nearby cells or active secondary carriers with sufficient signal. By default, observations are 30 seconds apart and successive trials start at least 5 minutes apart. The search respects the scheduled hours, calls, SMS protection and the other app's lock.
-
-Each eligible alternative is tried **once per pass**. The app starts with cells that previously met the target, then follows your list order. It waits for a usable lock and checks for active LTE carriers on that primary while testing the mobile data connection. The trial must reach the minimum and pass the data check. Otherwise the app restores the previous lock before trying another entry. **Recent switches** shows the outcome.
+The app keeps a new primary lock only when the modem reaches the minimum and the mobile data check succeeds. Otherwise it restores the previous lock before trying another entry. If the modem was unlocked, the app restores that unlocked state and the network chooses the serving cell. This may be a different cell from the one you started on. Check **Recent switches** for each result.
 
 Under **Timing**, **CA observation time** sets how long to watch for the target and working data after connecting to a trial cell (5–120 seconds). Leaving it blank uses the trial connection timeout, which defaults to 12 seconds. A longer observation window can extend the interruption.
 
-**4 of 5 cells checked** counts the starting primary and completed attempts. When there are no more candidates, the app keeps watching for untested entries. It can try a newly available cell after two qualifying observations, even if that cell appeared later. This can briefly interrupt data. A neighbour reading with missing signal strength can be filled in by an active secondary carrier on the same PCI and EARFCN. The same cell counts only once per scan.
+The pass ends when the target is reached or there are no more eligible alternatives. A cell appearing later or a drop in carrier count does not start another pass. Use **Start search** again when ready. Reloading the service or interrupting the pass cancels the remaining attempts. The app still finishes a pending rollback once it can safely restore the previous lock.
 
-The search stops when it reaches the target or finishes every entry. A later drop in carrier count does not restart it. **Search again** starts a fresh pass. Normally a service restart, configuration change or change of active timed list can also start a pass. The [upgrade pause](#install) takes precedence.
-
-The daemon reads [`AT+QCAINFO`](https://www.quectel.com/content/uploads/2024/05/Quectel_RG50xQRM5xxQ_Series_AT_Commands_Manual_V1.2.pdf#page=110) during regular LTE checks while the page is open and for up to a minute afterward. With a manual target and a managed lock, those checks continue while the page is closed. While waiting for a reading, LuCI keeps the selected minimum visible and pauses the live comparison.
+The daemon reads [`AT+QCAINFO`](https://www.quectel.com/content/uploads/2024/05/Quectel_RG50xQRM5xxQ_Series_AT_Commands_Manual_V1.2.pdf#page=110) during regular LTE checks. With monitoring enabled and a numeric CA target, these checks continue with the page closed, including on an unlocked modem in manual mode.
 
 ### Reading the Cells table
 
-**Available** means the modem can hear that cell. The CA column reports what the app has observed with that cell as the primary on the same AT port since boot. Seeing a cell as a secondary alone does not establish which CA combinations it can use as a primary.
+**Available** means the modem can hear that cell. A cell that first appears after a manual pass can show **Available** and **Not checked yet** together. It can be tested on your next pass. The CA column reports what the app has observed with that cell as the primary on the same AT port since boot. Seeing a cell as a secondary alone does not establish which CA combinations it can use as a primary.
 
 With a 4CA target, **Best 3CA** means the best confirmed reading so far was three carriers. **4CA seen** records a previous match, even if the live count has since dropped. **Single carrier only** means no active secondary was observed during the checks. Untested alternatives are marked **Not checked yet**. The latest trial result can also explain a failed lock, missing CA reading or unsuccessful data check. Trial counts enter the history only when the data check passes.
 
@@ -97,30 +102,30 @@ With a 4CA target, **Best 3CA** means the best confirmed reading so far was thre
 
 ## Install
 
-**Version 0.9.2 upgrades the separate CA app from v0.9.1.** The package is `auto-pci-cell-ca`. It has its own LuCI page, service, settings, history and saved lock. Installation leaves `auto-pci-cell` and its settings in place. Fresh installs start with automatic locking off and an empty list.
+**Version 0.9.3 upgrades the separate CA app from v0.9.2.** The package is `auto-pci-cell-ca`. It has its own LuCI page, service, settings, history and saved lock. Installation leaves `auto-pci-cell` and its settings in place.
 
-**Upgrading with a manual CA target** keeps your settings and pauses new CA trials. Monitoring and recovery from signal loss continue. If the live carrier count falls below the target, choose **Search again** when a brief interruption is acceptable. Rebooting the router also clears the upgrade pause. Restarting the service alone leaves the pause in place.
+**Fresh installs** start with **Turn on** unchecked, **Manual search only**, a **4CA** target, **Try better cells** unchecked and an empty list.
 
-Ordinary PCI priority changes on a healthy LTE connection wait one configured probe interval after an upgrade (five minutes by default). This covers an unlocked modem or an unlisted primary. Normal priority changes can briefly interrupt data when they resume.
+**Upgrading from v0.9.2** keeps your existing settings and cell lists. Older configurations lack `switch_mode`, so the app uses **Manual search only** even when the old `probe` value is `1`. This default survives reboots. If the app was on, it resumes monitoring. To restore automatic switching, explicitly select [Automatic cell management](#automatic-cell-management).
 
-**Upgrading a saved lock.** Older releases stored no modem identity. Upgrade with the original modem connected. With automatic locking enabled, the app can associate an older backup with a modem currently locked to a listed cell. Otherwise the app shows **Saved lock needs confirmation**. Only after checking that the original modem and AT port are selected, run `/usr/sbin/auto-pci-ca bind-backup` on the router. This associates the backup without changing the lock.
+If upgrading an older backup that lacks a modem identity, connect the original modem first. If the app shows **Saved lock needs confirmation**, verify the original modem and AT port before running `/usr/sbin/auto-pci-ca bind-backup` on the router. This associates the backup without changing the lock.
 
-On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-ca-0.9.2-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.9.2/auto-pci-cell-ca-0.9.2-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.9.2/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
+On APK-based NoobWRT or OpenWrt, download [auto-pci-cell-ca-0.9.3-r1.apk](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.9.3/auto-pci-cell-ca-0.9.3-r1.apk) and [SHA256SUMS](https://github.com/chathuwa/PCI-Cell-Lock-With-CA/releases/download/v0.9.3/SHA256SUMS). Copy both files to `/tmp`, verify the checksum and install the unsigned package.
 
     cd /tmp
-    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-ca-0.9.2-r1.apk
+    sha256sum -c SHA256SUMS && apk add --allow-untrusted /tmp/auto-pci-cell-ca-0.9.3-r1.apk
 
 On MyWRT, [build the IPK](#build) and install it with opkg.
 
-    opkg install /tmp/auto-pci-cell-ca_0.9.2-1_all.ipk
+    opkg install /tmp/auto-pci-cell-ca_0.9.3-1_all.ipk
 
-Log out of LuCI and back in. Open **Services → Auto Pci Cell with CA**, refresh the page and check for **LuCI v0.9.2** in the footer. On a fresh install, add your cells and order them by preference.
+Log out of LuCI and back in. Open **Services → Auto Pci Cell with CA**, refresh the page and check for **LuCI v0.9.3** in the footer. Follow [Monitor the current cell and 4CA](#monitor-the-current-cell-and-4ca) to get started.
 
 ### Switching between apps
 
-Keep both apps installed, but enable automatic locking in only one at a time. Turn off the current app in LuCI, choose **Save & Apply** and wait for it to finish releasing the lock before enabling the other app. The CA app pauses modem polling and lock changes while the original app is enabled or has a pending release. It resumes automatically when the original app finishes.
+Both apps can stay installed. Run only one at a time. Turn off the current app in LuCI, choose **Save & Apply** and wait for it to finish releasing the lock before enabling the other app. The CA app pauses modem polling and lock changes while the original app is enabled or has a pending release. It resumes automatically when the original app finishes.
 
-**If you installed CA v0.6.0 or v0.6.1**, those builds used the original package name. Installing v0.9.2 leaves that older build in place, so you may see two entries called **Auto Pci Cell with CA**. The older page ends in `/auto-pci-cell` and the new one ends in `/auto-pci-cell-ca`. Settings are separate and are not copied automatically.
+**If you installed CA v0.6.0 or v0.6.1**, those builds used the original package name. Installing v0.9.3 leaves that older build in place, so you may see two entries called **Auto Pci Cell with CA**. The older page ends in `/auto-pci-cell` and the new one ends in `/auto-pci-cell-ca`. Settings are separate and are not copied automatically.
 
 To restore the original app in that case, back up `/etc/config/auto-pci-cell`, disable locking on the older page and wait until `/etc/auto-pci-cell/original` is gone. Then replace the older package with your original Auto Pci Cell build, such as [v0.5.0](dist/auto-pci-cell-0.5.0-r1.apk). Check the cell list before enabling it. If you already have the original app, leave it installed.
 
@@ -134,9 +139,13 @@ MyWRT has its own PCI Lock. While it is on, this app pauses lock changes. To giv
 
 To remove the CA app, turn it off while the modem is reachable and idle. Allow the selected restore, keep or clear action to finish. Then use `opkg remove auto-pci-cell-ca` or `apk del auto-pci-cell-ca`. If removal reports a failed release, keep both `/etc/auto-pci-cell-ca/original` and `/etc/auto-pci-cell-ca/original.modem`. If the package was removed, reinstall it so it can finish the release. Retry removal once the modem is available.
 
-## Trying better cells
+## Automatic cell management
 
-In **Auto**, the app reads the modem's neighbour list, and if a better cell shows there twice it moves to it. It can also try a better cell at the interval you set, 5 minutes by default. A failed try drops the internet until the modem is back on the current cell, so these tries can be turned off or limited to set times. Moving away from a lost cell and moving back through the neighbour list still work at any time.
+Select **Settings → General → Switching mode → Automatic cell management** (`switch_mode=auto`) only if you want the app to manage the 4G lock without waiting for a button press. Review your active list and **Timing** settings before choosing **Save & Apply**. Automatic changes may interrupt the WAN and PassWall.
+
+The app can apply or repair a listed lock, move to a higher-priority neighbour after two observations, and recover from persistent signal loss. It can prefer listed primaries that previously reached a numeric CA target. With the **Auto** CA target it follows list order. If all eligible cells fail during loss recovery, it opens the lock.
+
+**Try better cells** is a separate option under **Timing**. It defaults to off when `probe` is unset. Enabling it permits automatic trials at the configured interval and during permitted hours. With a numeric CA target, a previously untested cell that becomes available later can trigger a trial in automatic mode. Disabling this option still allows recovery from signal loss and returns to higher-priority neighbours. Choose **Manual search only** to prevent those automatic moves too.
 
 ## Limits
 

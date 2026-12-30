@@ -5,13 +5,13 @@ const test = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
 const read = name => fs.readFileSync(path.join(__dirname, '../files', name), 'utf8');
-const loadView = new Function('_', 'rpc', 'view', 'uci', 'ui', 'E', 'form', 'poll', 'L', read('auto-pci-cell.js'));
+const loadView = new Function('_', 'rpc', 'view', 'uci', 'ui', 'E', 'form', 'poll', 'L', 'window', read('auto-pci-cell.js'));
 const pkgName = 'auto-pci-cell-ca';
 class ListValue {}
 
 // Run the real LuCI view with a small form, DOM and staged UCI store.
-async function render(status = {}, rows = [], { readonly = false, restart = () => ({ result: 'ok' }), internet = () => ({ result: 'ok' }) } = {}) {
-	const options = {}, inputs = {}, calls = {}, requests = [], notifications = [];
+async function render(status = {}, rows = [], { readonly = false, restart = () => ({ result: 'ok' }), internet = () => ({ result: 'ok' }), confirm = () => true } = {}) {
+	const options = {}, settings = {}, inputs = {}, calls = {}, requests = [], notifications = [];
 	let applied = false, poll;
 	const uci = {
 		load(pkg) { assert.equal(pkg, pkgName); },
@@ -28,10 +28,11 @@ async function render(status = {}, rows = [], { readonly = false, restart = () =
 	class DynamicList { async parse() {} }
 	const section = {
 		tab() {},
-		taboption(tab, ...args) { return Object.assign(this.option(...args), { tab }); },
+		taboption(tab, ...args) { return settings[args[1]] = Object.assign(this.option(...args), { tab }); },
 		option(type, name, title, description) {
 			return options[name] = {
-				section: this, option: name, type, description, choices: [], depends() {},
+				section: this, option: name, type, description, choices: [], dependencies: [],
+				depends(key, val) { this.dependencies.push(typeof key === 'string' ? { [key]: val } : key); },
 				value(key, label) { this.choices.push([key, label]); },
 				formvalue: () => inputs[name],
 				parse: DynamicList.prototype.parse
@@ -63,7 +64,7 @@ async function render(status = {}, rows = [], { readonly = false, restart = () =
 		}
 	};
 	const view = loadView(x => x, rpc, { extend: x => x }, uci, ui, E,
-		{ Map: FormMap, DynamicList, ListValue }, { add(callback) { poll = callback; } }, { resolveDefault: x => x });
+		{ Map: FormMap, DynamicList, ListValue }, { add(callback) { poll = callback; } }, { resolveDefault: x => x }, { confirm });
 	const page = await view.render(await view.load());
 	const contents = el => Array.isArray(el) ? el.flatMap(contents)
 		: el?.tag ? [el, ...contents(el.body)] : [el];
@@ -74,6 +75,7 @@ async function render(status = {}, rows = [], { readonly = false, restart = () =
 	return {
 		refresh: async changes => { Object.assign(status, changes); await poll(); },
 		get internet() { return contents(box).find(el => el?.tag === 'button' && el.attrs.class.includes('apcca-test-internet')); },
+		get start() { return contents(box).find(el => el?.tag === 'button' && el.body === 'Start search'); },
 		get summary() { return contents(box).filter(el => typeof el === 'string').join(' '); },
 		pills: nodes.filter(el => el?.attrs?.class?.startsWith('apcca-pill ')),
 		network: contents(nodes.find(el => el?.attrs?.class?.split(' ').includes('apcca-network')))
@@ -87,7 +89,7 @@ async function render(status = {}, rows = [], { readonly = false, restart = () =
 		button: nodes.find(el => el?.tag === 'button'),
 		search: nodes.find(el => el?.tag === 'button' && el.body === 'Search again'),
 		text: nodes.filter(el => typeof el === 'string').join(' '),
-		applied: () => applied, inputs, options
+		applied: () => applied, inputs, options, settings
 	};
 }
 
@@ -261,7 +263,7 @@ test('the mobile test shows the last success separately from a later failed atte
 
 test('Test internet requires write access and a usable mobile connection with no lock conflict', async () => {
 	const base = { state: 'locked', serving: 'lte' };
-	for (const state of ['locked', 'off', 'other_radio', 'no_cells', 'no_list', 'recovery', 'unlisted_lock', 'list_change', 'wrong_cell', 'weak_signal']) {
+	for (const state of ['locked', 'monitoring', 'off', 'other_radio', 'no_cells', 'no_list', 'recovery', 'unlisted_lock', 'list_change', 'wrong_cell', 'weak_signal']) {
 		const page = await render({ state, serving: state === 'other_radio' ? 'other' : 'lte' });
 		assert.equal(page.internet.body, 'Test internet');
 		assert.equal(page.internet.attrs.type, 'button');
@@ -443,17 +445,36 @@ test('aggregation hides obsolete readings when the modem or sample is unavailabl
 	}
 });
 
-test('the General tab defaults to Auto and offers 2CA, 3CA and 4CA as preferences', async () => {
+test('the General tab defaults to 4CA and preserves Auto, 2CA, 3CA and 4CA preferences', async () => {
 	const { options } = await render();
 	const target = options.ca_target;
 	assert.equal(target.tab, 'general');
 	assert.equal(target.type, ListValue);
-	assert.equal(target.default, '0');
+	assert.equal(target.default, '4');
 	assert.equal(target.rmempty, false);
 	assert.deepEqual(target.choices, [['0', 'Auto'], ['2', '2CA'], ['3', '3CA'], ['4', '4CA']]);
-	assert.match(target.description, /primary cells.*minimum.*since router boot.*AT port, PCI and EARFCN.*list order breaks ties.*network.*permanent/i);
-	assert.match(target.description, /Try better cells/);
+	assert.match(target.description, /Auto.*minimum.*Start search.*network.*permanent/i);
 	assert.match(options.probe.description, /one pass.*interval.*schedule.*interrupt.*internet/i);
+});
+
+test('monitoring is opt-in, manual search is the safe default and probe persists as off', async () => {
+	const { settings } = await render();
+	assert.equal(settings.enabled.default, '0');
+	assert.equal(settings.enabled.rmempty, false);
+	assert.equal(settings.switch_mode.type, ListValue);
+	assert.equal(settings.switch_mode.tab, 'general');
+	assert.deepEqual(settings.switch_mode.choices.map(v => v[0]), ['manual', 'auto']);
+	assert.equal(settings.switch_mode.default, 'manual');
+	assert.equal(settings.switch_mode.rmempty, false);
+	assert.match(settings.switch_mode.description, /monitor.*Start search.*automatic/i);
+	assert.match(settings.off_action.description, /restor.*WAN.*PassWall/i);
+	assert.equal(settings.probe.default, '0');
+	assert.equal(settings.probe.rmempty, false);
+	assert.deepEqual(settings.probe.dependencies, [{ switch_mode: 'auto' }]);
+	for (const name of ['probe_interval', 'probe_timeout', 'ca_observe', 'probe_schedule']) {
+		assert.deepEqual(settings[name].dependencies, [{ switch_mode: 'manual' }, { switch_mode: 'auto', probe: '1' }]);
+		assert.equal(settings[name].retain, true);
+	}
 });
 
 test('the applied minimum is compared with live carrier count including bare OK', async () => {
@@ -531,6 +552,71 @@ test('CA preference is explained in switch history', async () => {
 });
 
 const searching = { ...aggregated, enabled: '1', state: 'locked', ca_target: '4', ca_tried: '1' };
+const monitoring = { ...aggregated, enabled: '1', state: 'monitoring', switch_mode: 'manual',
+	ca_target: '4', ca_search: 'manual', priority: '1', count: '5' };
+
+test('manual mode reports the actual primary and minimum without claiming an automatic lock', async () => {
+	const page = await render({ ...monitoring });
+	assert.deepEqual(page.badgeGroups[0], ['ON', 'Monitoring']);
+	assert.match(page.text, /Switching Manual only/);
+	assert.match(page.text, /3CA active Minimum 4CA · Below target/);
+	assert.match(page.text, /CA search.*monitor.*current cell/i);
+	assert.doesNotMatch(page.text, /Locked|Switching Allowed|Watching for untested|Search again/);
+	assert.equal(page.start.attrs.type, 'button');
+	assert.match(page.text, /interrupt.*internet.*WAN.*PassWall/i);
+	assert.deepEqual(page.requests, [['status'], ['ports']]);
+	await page.refresh({ ca_state: 'inactive', ca_count: '1' });
+	assert.ok(page.start);
+	assert.deepEqual(page.requests.at(-1), ['status']);
+});
+
+test('Start search requires current LTE below the target, a candidate and writable manual mode', async () => {
+	for (const ca_search of ['manual', 'complete', 'no_candidates', 'met', 'interrupted']) {
+		const page = await render({ ...monitoring, ca_search, ca_checked: '2' });
+		assert.ok(page.start, ca_search);
+		assert.doesNotMatch(page.text, /Watching for untested|Search again/);
+	}
+	for (const changes of [
+		{ state: 'peer_lock' }, { state: 'other_lock' }, { state: 'switching' }, { state: 'lock_conflict' },
+		{ ca_search: 'scheduled' }, { ca_search: 'testing' }, { ca_search: 'waiting' }, { ca_search: 'observing' },
+		{ ca_search: 'restoring' }, { ca_search: 'protected' }, { ca_state: 'waiting' }, { ca_state: 'unavailable' },
+		{ running: false }, { enabled: '0' }, { ca_target: '0' }, { ca_target: '3' }, { ca_target: '2' },
+		{ serving: 'other' }, { serving: 'none' }, { port: '' }, { count: '0' }, { count: '1', priority: '1' },
+		{ pending: '2' }, { count: '6' }, { count: '2', priority: '3' }, { priority: '' },
+		{ ca_state: 'inactive', ca_count: '3' }, { ca_count: '2.5' }
+	]) assert.equal((await render({ ...monitoring, ...changes })).start, undefined, JSON.stringify(changes));
+	assert.equal((await render(monitoring, [], { readonly: true })).start, undefined);
+	assert.ok((await render({ ...monitoring, count: '1', priority: '0' })).start);
+	assert.match((await render({ ...monitoring, count: '1' })).text, /add.*another.*cell/i);
+	assert.match((await render({ ...monitoring, ca_search: 'waiting', ca_wait: '39' })).text, /Next try in 39 s/);
+});
+
+test('a manual search must be explicitly confirmed and cannot repeat during a stale poll', async () => {
+	let accepted = false, prompts = [];
+	const page = await render({ ...monitoring }, [], { confirm: msg => { prompts.push(msg); return accepted; } });
+	await page.start.attrs.click({ currentTarget: page.start });
+	assert.match(prompts[0], /interrupt.*WAN.*PassWall/i);
+	assert.deepEqual(page.requests, [['status'], ['ports']]);
+	accepted = true;
+	await page.start.attrs.click({ currentTarget: page.start });
+	await page.refresh({});
+	assert.match(page.summary, /Search requested/);
+	assert.equal(page.start, undefined);
+	await page.refresh({ ca_search: 'observing' });
+	assert.match(page.summary, /Checking which listed neighbours/i);
+	await page.refresh({ ca_search: 'complete' });
+	assert.ok(page.start);
+	assert.equal(page.requests.filter(([method]) => method === 'restart_search').length, 1);
+	assert.equal(page.applied(), false);
+	await page.start.attrs.click({ currentTarget: page.start });
+	await page.refresh({ ca_search: 'no_candidates' });
+	assert.match(page.summary, /No other eligible/);
+	assert.ok(page.start);
+	const rejected = await render({ ...monitoring }, [], { restart: () => ({ result: 'unavailable' }) });
+	await rejected.start.attrs.click({ currentTarget: rejected.start });
+	assert.equal(rejected.start.disabled, false);
+	assert.equal(rejected.notifications[0][0], 'warning');
+});
 
 const retrying = {
 	...searching, ca_state: 'unavailable', ca_search: 'unavailable', ca_error: 'timeout',

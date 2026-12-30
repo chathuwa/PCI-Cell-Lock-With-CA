@@ -205,6 +205,10 @@ rm "$box/run/restart_search"
 printf 'enabled=1\nstate=locked\nca_target=4\nca_search=paused\n' > "$box/run/status"
 rpc_call call restart_search | grep -q '"ok"' || fail 'could not start a paused search'
 test -f "$box/run/restart_search"
+rm "$box/run/restart_search"
+printf 'enabled=1\nstate=locked\nswitch_mode=auto\nca_target=4\nca_search=complete\n' > "$box/run/status"
+rpc_call call restart_search | grep -q '"ok"' || fail 'explicit automatic mode lost legacy restart'
+rm "$box/run/restart_search"
 
 # Only a write grant may request a mobile check. The RPC must only enqueue
 # work for the daemon; stub out every modem, network and service operation.
@@ -214,9 +218,10 @@ if sed -n '/"read":/,/"write":/p' "$acl" | grep -q '"test_internet"'; then
 	fail 'read-only ACL permits internet tests'
 fi
 sed -n '/"write":/,$p' "$acl" | grep -q '"auto-pci-cell-ca".*"test_internet"' || fail 'write ACL lacks internet tests'
-internet_rpc() (
+mock_rpc() (
 	APC_RUN="$box/run" APC_PEER_ORIG="$box/peer" APC_UPTIME="$box/uptime"
 	pidof() { [ "$1" = auto-pci-ca ] && [ "$running" = 1 ]; }
+	date() { [ "$1" = +%s ] && echo 1700000000; }
 	uci() {
 		case "$*" in
 		'-q get pcilock.cfg.enabled') echo "$firmware" ;;
@@ -232,9 +237,10 @@ internet_rpc() (
 	sms_tool_q() { touch "$box/unexpected"; return 1; }
 	tom_modem() { touch "$box/unexpected"; return 1; }
 	mmcli() { touch "$box/unexpected"; return 1; }
-	set -- call test_internet
+	set -- call "$1"
 	. "$box/plugin"
 )
+internet_rpc() { mock_rpc test_internet; }
 internet_status() {
 	printf 'enabled=%s\nstate=%s\nport=%s\nserving=%s\nca_search=%s\n' "$enabled" "$1" "$2" "$3" "${4:-}" > "$box/run/status"
 }
@@ -243,6 +249,9 @@ refuse_internet() {
 	test ! -e "$box/run/test_internet"
 }
 running=1 firmware=0 enabled=1
+internet_status monitoring qmodem lte manual
+internet_rpc | grep -q '"ok"' || fail 'manual LTE monitoring refused internet check'
+rm "$box/run/test_internet"
 for state in no_modem no_answer switching peer_lock other_lock lock_conflict lock_unknown modem_mismatch backup_unbound; do
 	internet_status "$state" qmodem lte
 	refuse_internet "$state"
@@ -285,6 +294,69 @@ for serving in lte other; do
 	internet_rpc | grep -q '"ok"' || fail "monitor-only $serving refused"
 	grep -qx 1090 "$queued"
 	rm "$queued"
+done
+test ! -e "$box/unexpected"
+
+# Manual search accepts a fresh LTE snapshot even without a managed lock.
+# A single listed cell is an alternative only when it is not the primary.
+manual="$box/run/restart_search"
+cat > "$box/monitor" <<'EOF'
+enabled=1
+switch_mode=manual
+state=monitoring
+ca_target=4
+ca_search=manual
+serving=lte
+port=qmodem
+ca_state=active
+ca_count=3
+count=1
+priority=0
+pending=0
+updated=1699999999
+EOF
+manual_refused() {
+	mock_rpc restart_search | grep -q '"unavailable"' || fail "manual search accepted $1"
+	test ! -e "$manual"
+}
+for change in enabled=0 state=locked state=peer_lock state=other_lock state=lock_conflict \
+	state=switching switch_mode=auto serving=other serving=none port= count=0 priority=1 priority=6 pending=2 \
+	ca_target=0 ca_target=3 ca_count=4 ca_count=1 ca_count= ca_state=waiting ca_state=unavailable \
+	ca_search=testing ca_search=restoring ca_search=waiting ca_search=scheduled ca_search=protected \
+	updated=1699999910 updated=1700000001 updated=; do
+	sed "s/^${change%%=*}=.*/$change/" "$box/monitor" > "$box/run/status"
+	manual_refused "$change"
+done
+sed 's/^state=.*/state=locked/;s/^ca_search=.*/ca_search=complete/' "$box/monitor" > "$box/run/status"
+manual_refused 'manual mode via the legacy locked path'
+cp "$box/monitor" "$box/run/status"
+touch "$box/peer"
+manual_refused 'original app owns lock'
+rm "$box/peer"
+touch "$box/run/ca_trial"
+manual_refused 'trial pending'
+rm "$box/run/ca_trial"
+firmware=1
+manual_refused 'firmware lock'
+firmware=0 running=0
+manual_refused 'daemon stopped'
+running=1
+echo '2000.05 61.0' > "$box/uptime"
+mock_rpc restart_search | grep -q '"ok"' || fail 'unlisted primary blocked manual search'
+printf '2000\n' > "$box/manual-stamp"
+cmp "$box/manual-stamp" "$manual"
+echo '2089.99 61.0' > "$box/uptime"
+mock_rpc restart_search | grep -q '"unavailable"' || fail 'duplicate manual search accepted'
+cmp "$box/manual-stamp" "$manual"
+echo '2090.01 61.0' > "$box/uptime"
+mock_rpc restart_search | grep -q '"ok"' || fail 'stale manual search blocked new request'
+grep -qx 2090 "$manual"
+rm "$manual"
+for stopped in met complete no_candidates interrupted; do
+	sed "s/^ca_search=.*/ca_search=$stopped/; s/^ca_state=.*/ca_state=inactive/; /^ca_count=/d; s/^count=.*/count=2/; s/^priority=.*/priority=1/" \
+		"$box/monitor" > "$box/run/status"
+	mock_rpc restart_search | grep -q '"ok"' || fail "manual search refused on single LTE carrier after $stopped"
+	rm "$manual"
 done
 test ! -e "$box/unexpected"
 

@@ -67,6 +67,8 @@ OP_NAME=
 OP_NEXT=0
 OP_QUERY=AT+QSPN
 CA_TARGET=0
+SWITCH_MODE=manual
+MANUAL_PASS=0
 CA_SAMPLE=
 CA_COUNT=
 CA_LAST_KEY=
@@ -240,6 +242,7 @@ clear_radio_status() {
 pause_for_peer() {
 	# Rediscover the modem and its actual lock after the other app lets go.
 	# Preserve our own original lock so a pending restore can still finish.
+	cancel_manual
 	STATE=peer_lock DETAIL= PORT= STARTED=0 TARGET=0 RECOVERY=1 PENDING=0 ROLLBACK=
 	BAD_SINCE= MISMATCH_SINCE= CALM_SINCE=0
 	reset_data
@@ -252,13 +255,17 @@ pause_for_peer() {
 load_config() {
 	ENABLED=$(uci -q get "$NAME.main.enabled")
 	[ "$ENABLED" = 1 ] || ENABLED=0
+	# Existing configurations may contain probe=1 or omit the flag.
+	# Neither is consent to start switching when monitoring is enabled.
+	SWITCH_MODE=$(uci -q get "$NAME.main.switch_mode")
+	[ "$SWITCH_MODE" = auto ] || SWITCH_MODE=manual
 	CA_TARGET=$(uci -q get "$NAME.main.ca_target")
 	case "$CA_TARGET" in 2|3|4) ;; *) CA_TARGET=0 ;; esac
 	PORT_MODE=$(uci -q get "$NAME.main.at_port_mode")
 	MANUAL_PORT=$(uci -q get "$NAME.main.manual_at_port")
 	OFF_ACTION=$(uci -q get "$NAME.main.off_action")
 	PROBE=$(uci -q get "$NAME.main.probe")
-	[ "$PROBE" = 0 ] || PROBE=1
+	[ "$PROBE" = 1 ] || PROBE=0
 	PROBE_SCHED=$(uci -q get "$NAME.main.probe_schedule")
 	PROBE_FROM=$(uci -q get "$NAME.main.probe_from")
 	PROBE_TO=$(uci -q get "$NAME.main.probe_to")
@@ -729,8 +736,17 @@ sample_ca() {
 }
 
 reset_search() {
+	MANUAL_PASS=0
 	CA_SEARCH= CA_TRIED=0 CA_VISITED= CA_ORIGIN= CA_NEXT= CA_WAIT= CA_SCANS=0
 	rm -f "$RUN/restart_search"
+}
+
+cancel_manual() {
+	[ "$SWITCH_MODE" = manual ] || return 0
+	if [ "$MANUAL_PASS" = 1 ] || [ -f "$RUN/restart_search" ]; then
+		reset_search
+		PENDING=0
+	fi
 }
 
 # A successful PCI lock is only the start of a trial. Use a short observation
@@ -1139,7 +1155,7 @@ can_test_data() {
 	case "$S_ST" in lte|other) ;; *) return 1 ;; esac
 	case "$CA_SEARCH" in testing|restoring) return 1 ;; esac
 	case "$STATE" in
-	locked|off|other_radio|no_cells|no_list|recovery|unlisted_lock|list_change|wrong_cell|weak_signal) ;;
+	locked|monitoring|off|other_radio|no_cells|no_list|recovery|unlisted_lock|list_change|wrong_cell|weak_signal) ;;
 	*) return 1 ;;
 	esac
 	! other_lock_on
@@ -1248,6 +1264,9 @@ recover_trial() {
 go_cell() {
 	local i=$1 reason=$2 from to t0 limit=$VERIFY before accepted=0
 
+	if [ "$SWITCH_MODE" = manual ]; then
+		[ "$MANUAL_PASS" = 1 ] && [ "$reason" = ca_probe ] || return 2
+	fi
 	case "$reason" in probe|ca_probe) limit=$PROBE_WAIT ;; esac
 	label "$TARGET"
 	from=$R
@@ -1500,7 +1519,7 @@ try_up() {
 
 	# The ordinary priority probe also runs on a healthy unlisted cell.
 	# Respect one probe interval after upgrade, even across service restarts.
-	if [ -f "$RUN/pause_search" ] && [ "$S_ST" = lte ] && strong &&
+	if [ "$SWITCH_MODE" = auto ] && [ -f "$RUN/pause_search" ] && [ "$S_ST" = lte ] && strong &&
 	   read -r upgraded < "$RUN/pause_search"; then
 		now
 		case "$upgraded" in
@@ -1593,18 +1612,86 @@ probe_time() {
 	fi
 }
 
+# Only a fresh LuCI request can arm one manual pass. A monitor never
+# claims an open lock just because the serving cell appears in the list.
+start_manual_pass() {
+	local queued
+
+	[ -f "$RUN/restart_search" ] || return 1
+	read -r queued < "$RUN/restart_search"
+	rm -f "$RUN/restart_search" || return 1
+	[ "$MANUAL_PASS" = 0 ] || return 1
+	case "$queued" in ''|*[!0-9]*) return 1 ;; esac
+	now
+	[ "$queued" -le "$NOW" ] && [ "$queued" -gt $((NOW - 90)) ] || return 1
+	[ -n "$CA_COUNT" ] && [ "$CA_COUNT" -lt "$CA_TARGET" ] || return 1
+	serving_idx
+	[ "$N" -gt 1 ] || [ "$R" = 0 ] || return 1
+	# A read-only check of the actual lock supplies the rollback context.
+	startup_target || { STATE=lock_unknown; return 1; }
+	reset_search
+	serving_idx
+	CA_ORIGIN=$R MANUAL_PASS=1
+}
+
+monitor_cell() {
+	STATE=monitoring
+	if [ "$S_ST" != lte ]; then
+		cancel_manual
+		[ "$S_ST" != none ] || STATE=signal_lost
+		[ "$S_ST" != other ] || STATE=other_radio
+		return 0
+	fi
+	sample_ca
+	if [ "$N" = 0 ] || [ "$CA_TARGET" = 0 ]; then
+		cancel_manual
+		if [ "$N" = 0 ]; then
+			STATE=no_cells
+			[ "$LIST" != none ] || STATE=no_list
+		fi
+	else
+		if [ -f "$RUN/restart_search" ]; then
+			start_manual_pass
+		fi
+		[ "$STATE" = monitoring ] || return 0
+		if [ "$MANUAL_PASS" = 1 ]; then
+			search_ca
+			case "$CA_SEARCH" in
+			met|complete|no_candidates|interrupted) MANUAL_PASS=0 ;;
+			esac
+			# The radio and saved lock may now be different. Only the
+			# explicit pass, never ordinary priority management, can continue.
+			case "$STATE" in
+			locked|recovery|unlisted_lock|wrong_cell) STATE=monitoring ;;
+			esac
+			return 0
+		fi
+		case "$CA_SEARCH" in
+		met|complete|no_candidates|interrupted) ;;
+		*) CA_SEARCH=manual ;;
+		esac
+	fi
+	now
+	if [ $((NOW - LAST_NEIGH)) -ge "$NEIGH_EVERY" ]; then
+		LAST_NEIGH=$NOW
+		read_neighbours "$CA_SAMPLE"
+	fi
+	return 0
+}
+
 # With a live manual target, examine all eligible listed primaries once.
 # Normal priority probing must not move us back to a rejected cell afterwards.
 search_ca() {
-	local i seen fresh=0 first_seen=0 IFS=' '
+	local i seen current fresh=0 first_seen=0 IFS=' '
 
 	CA_NEXT= CA_WAIT= PENDING=0
-	if [ "$PROBE" != 1 ]; then
+	if [ "$SWITCH_MODE" = manual ]; then
+		[ "$MANUAL_PASS" = 1 ] || return 0
+	elif [ "$PROBE" != 1 ]; then
 		CA_SEARCH=disabled
 		look_up
 		return
-	fi
-	if [ -f "$RUN/restart_search" ]; then
+	elif [ -f "$RUN/restart_search" ]; then
 		rm -f "$RUN/pause_search"
 		reset_search
 	fi
@@ -1626,7 +1713,7 @@ search_ca() {
 	fi
 	# Continue observations but avoid replaying a disruptive CA pass
 	# simply because the package was upgraded.
-	if [ -f "$RUN/pause_search" ]; then
+	if [ "$SWITCH_MODE" = auto ] && [ -f "$RUN/pause_search" ]; then
 		CA_SEARCH=paused
 		return 0
 	fi
@@ -1636,7 +1723,7 @@ search_ca() {
 	met|interrupted) return 0 ;;
 	complete|no_candidates) [ "$fresh" = 1 ] || return 0 ;;
 	esac
-	if [ "$N" -lt 2 ]; then
+	if [ "$N" -lt 2 ] && [ "$CA_ORIGIN" != 0 ]; then
 		CA_SEARCH=no_candidates
 		return 0
 	fi
@@ -1646,9 +1733,11 @@ search_ca() {
 	fi
 	CA_SEARCH=observing
 	[ "$CA_SCANS" -ge 2 ] || return 0
+	serving_idx
+	current=$R
 	rank_cells
 	for i in $R; do
-		[ "$i" != "$TARGET" ] && [ "$i" != "$CA_ORIGIN" ] || continue
+		[ "$i" != "$TARGET" ] && [ "$i" != "$CA_ORIGIN" ] && [ "$i" != "$current" ] || continue
 		case " $CA_VISITED " in *" $i "*) continue ;; esac
 		eval "seen=\$SEEN_$i"
 		[ "$seen" -gt 0 ] && ! held "$i" || continue
@@ -1675,7 +1764,11 @@ search_ca() {
 			eval "seen=\$SEEN_$i"
 			[ "$seen" -ge 2 ] || { CA_NEXT=; return 0; }
 		fi
-		try_up "$i" ca_probe
+		# A missing lock snapshot, identity mismatch or journal error
+		# must not leave a manual request armed for a later retry.
+		try_up "$i" ca_probe || {
+			[ "$?" != 2 ] || cancel_manual
+		}
 		[ "$PENDING" = 0 ] || CA_SEARCH=protected
 		return 0
 	done
@@ -1762,6 +1855,7 @@ write_status() {
 	now
 	{
 		echo "enabled=$ENABLED"
+		echo "switch_mode=$SWITCH_MODE"
 		echo "state=$STATE"
 		echo "detail=$DETAIL"
 		echo "port=$PORT"
@@ -1920,6 +2014,7 @@ tick_on() {
 			return
 		fi
 		STATE=other_lock
+		cancel_manual
 		reset_data
 		phone_state
 		return
@@ -1940,6 +2035,12 @@ tick_on() {
 		return
 	fi
 	check_list
+	if [ "$SWITCH_MODE" = manual ]; then
+		phone_state
+		phone_busy || PROTECT=none
+		monitor_cell
+		return
+	fi
 	if [ "$N" = 0 ]; then
 		STATE=no_cells
 		[ "$LIST" = none ] && STATE=no_list
@@ -2066,7 +2167,7 @@ calm_sleep() {
 	local delay=$INTERVAL
 
 	now
-	if [ "$STATE" = locked ] && [ "$PENDING" = 0 ]; then
+	if { [ "$STATE" = locked ] || [ "$STATE" = monitoring ]; } && [ "$PENDING" = 0 ]; then
 		[ "$CALM_SINCE" -gt 0 ] || CALM_SINCE=$NOW
 	else
 		CALM_SINCE=0
@@ -2139,6 +2240,7 @@ main() {
 		if read_serving; then
 			AT_FAILS=0
 		else
+			cancel_manual
 			AT_FAILS=$((AT_FAILS + 1))
 			STATE=no_answer BAD_SINCE= MISMATCH_SINCE=
 			write_status
